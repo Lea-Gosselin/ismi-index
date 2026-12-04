@@ -10,6 +10,7 @@ data:
   historical_weights: 2000-2030 COICOP Items CPI Japan.xlsx
   mapping_coicop: Historical COICOP mapping to items.xlsx
   headline_series: "0001"
+  core_series: "0168" # Core-core, All items, less food (less alcoholic beverages) and energy - Similar to American / European core
   estat_api_key: estat_api_key
 
 ismi:
@@ -17,19 +18,10 @@ ismi:
   momentum_lags: 3
   inflation_lag: 1
 
-# persistence:
-#   model: rw # simple
-#   inflation_lag: 1
-#   estimate_mu: true
-#   estimate_rho_bar: true
-#   p_lag: 1
-#   q_lag: 0
-#   initial_params: [0.0005, 0.8989, 0.002238, 1] # mu, rho_bar, F, (phi if augmented), D and B ([0.000994, 0.435294, 0.950284, 0.001747, 0.043540])
-#   startDate: "2001-01-01"
-
 persistence:
   model: arma # simple
   inflation_lag: 1
+  target: core
   estimate_mu: true
   estimate_rho_bar: true
   p_lag: 1

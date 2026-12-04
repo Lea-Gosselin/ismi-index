@@ -13,7 +13,7 @@ for country in countries:
     print("Country:", config["country"])
     
     # 2. Collect and prepare data
-    prices, weights = collect_data(country)
+    prices, weights, TVPSerie = collect_data(country)
 
     print("\n--- DATA COLLECTION ---")
     print("Prices:", prices.shape)
@@ -22,7 +22,7 @@ for country in countries:
 
 
     # 7. Save standardized inputs
-    folder = save_input(country, prices, weights)
+    folder = save_input(country, prices, weights, TVPSerie)
 
     print("\nFiles saved to:", folder)
     print(f"{country.upper()} collection test passed!")

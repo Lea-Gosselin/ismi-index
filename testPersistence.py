@@ -1,6 +1,6 @@
 from fismi.io import load_input, save_persistence, load_config
 from fismi.models import estimate_persistence
-from fismi.maths import rmse
+from fismi.maths import rmse, localProjections, rollingLocalProjections
 import matplotlib.pyplot as plt
 import matplotlib.pyplot as plt
 from matplotlib.ticker import AutoMinorLocator
@@ -10,25 +10,37 @@ import numpy as np
 import matplotlib.dates as mdates
 from scipy.stats import norm
 import statsmodels.api as sm 
+import os
+from fismi.data import query
 from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
 from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.tsa.arima.model import ARIMA
+from dotenv import load_dotenv
+from pathlib import Path
+
+# Path
+ROOT = Path(__file__).resolve().parents[2]
+
+# Load private environment variables
+load_dotenv(ROOT / ".env")
 
 # ["US", "EA", "UK", "JP"]
 
-for country in ["US", "EA", "UK", "JP"]:
-
-    print(f"\n--- {country} ---")
-
+for country in ["UK"]:
     config = load_config(country)
-    prices, weights = load_input(country)
+    params = config["data"] 
+    target = config["persistence"]["target"].upper()
     startDate = config["persistence"]["startDate"]
     p = config["persistence"]["p_lag"]
     q = config["persistence"]["q_lag"]
     inf_lag = config["persistence"]["inflation_lag"]
-    pi = np.log(prices.loc[prices.index >= startDate, "HEADLINE"]).diff(inf_lag).dropna()
     model_name = config['persistence']['model']
-        
+    
+    print(f"\n--- {country} ---")
+    _, _, prices = load_input(country)
+
+    pi = np.log(prices.loc[prices.index >= startDate, target]).diff(inf_lag).dropna()
+
     ## 1) Estimate an ARMA(p,q) on the full sample
     model = ARIMA(
         pi,
@@ -101,7 +113,7 @@ for country in ["US", "EA", "UK", "JP"]:
     df = persistence["results"].copy()
 
     # Actual inflation (log differences, in %)
-    headline = prices["HEADLINE"].sort_index()
+    headline = prices[target].sort_index()
     mom = 100 * np.log(headline).diff(1)
     yoy = 100 * np.log(headline).diff(12)
 
@@ -111,7 +123,7 @@ for country in ["US", "EA", "UK", "JP"]:
     yoy = yoy.reindex(dates)
     
     # RMSE MoM
-    forecastInflation = df['FittedInflation'].values*100
+    forecastInflation = df['ForecastInflation'].values*100
     rmseMoM = rmse(mom.values/100, forecastInflation/100)
 
 
@@ -127,9 +139,6 @@ for country in ["US", "EA", "UK", "JP"]:
     varRho = np.asarray(
         df['VarStateSmoothed']
     )
-
-    z90 = norm.ppf(0.95)
-
     stdRho = np.sqrt(
         np.maximum(varRho, 0)
     )
@@ -448,3 +457,141 @@ for country in ["US", "EA", "UK", "JP"]:
         columns=["TVP-AR(1)"]
     )
     print(dfDiagnostics.round(4))
+    
+    # Projections locales
+    coefs, IC10, IC90, SDPlus, SDMinus = localProjections(
+        pi, # Monthly Core or Headline inflation
+        p=12,
+        h=np.arange(13)
+    )
+
+    IRF = coefs["Inflation"]
+    IRF1 = IRF.loc[1]
+    IRF12 = IRF.loc[12]
+    CumIRF12 = IRF.loc[1:12].sum()
+    
+    fig, ax = plt.subplots(figsize=(12, 5))
+
+    ax.fill_between(
+        IRF.index, IC10, IC90,
+        color="steelblue", alpha=0.15,
+        label="90% confidence interval"
+    )
+
+    ax.fill_between(
+        IRF.index, SDMinus, SDPlus,
+        color="steelblue", alpha=0.25,
+        label="±1 standard error"
+    )
+
+    ax.plot(
+        IRF.index, IRF,
+        color="darkblue", lw=2,
+        label="Impulse response"
+    )
+
+    ax.axhline(0, color="black", lw=0.8)
+
+    ax.set(
+        title="Inflation persistence — Local projections",
+        xlabel="Horizon (months)",
+        ylabel="Impulse response",
+        xticks=IRF.index
+    )
+
+    ax.legend(frameon=False)
+    ax.grid(alpha=0.2)
+
+    plt.tight_layout()
+    plt.show()
+    
+    # Rolling IRF
+    LP = rollingLocalProjections(
+        pi
+    )
+    
+    correl = pi.rolling(60).corr(pi.shift(1))
+    
+    fig, ax = plt.subplots(figsize=(16, 5))
+
+    ax.plot(
+        LP["IRF1"],
+        color="steelblue", lw=2,
+        label="Rolling local projections — IRF(1)"
+    )
+    
+    # # IC 90% on LP
+    # ax.fill_between(
+    #     LP.index,
+    #     LP["Lower1"],
+    #     LP["Upper1"],
+    #     color="steelblue", alpha=0.15,
+    #     label="90% confidence interval"
+    # )
+
+    ax.plot(
+        rhoFiltered + estParams[2],
+        color="darkblue", lw=1.5,
+        label="TVP-ARMA — IRF(1)"
+    )
+
+    # Smoothed IC 90% on filtered coefficient
+    irf = rhoFiltered + estParams[2] 
+    rhoLower = irf - z90 * stdRho
+    rhoUpper = irf + z90 * stdRho
+    
+    ax.fill_between(
+        rhoFiltered.index,
+        rhoLower,
+        rhoUpper,
+        color="steelblue", alpha=0.15,
+        label="90% confidence interval"
+    )
+    
+    ax.plot(
+        correl,
+        color="dimgray", lw=1.5, linestyle="--",
+        label="60-month rolling autocorrelation"
+    )
+
+    ax.axhline(0, color="black", lw=0.8)
+
+    ax.set(
+        title="Inflation persistence — Alternative measures",
+        ylabel="Short-term propagation"
+    )
+
+    ax.legend(frameon=False)
+    ax.grid(alpha=0.2)
+
+    plt.tight_layout()
+    plt.show()
+    
+    # Save to Excel - LP up to 12 month ahead
+    dfLp = pd.DataFrame({
+        "IRF": IRF,
+        "CI90Lower": IC10,
+        "CI90Upper": IC90,
+        "SDLower": SDMinus,
+        "SDUpper": SDPlus
+    })
+
+    dfLp.index.name = "Horizon"
+
+    # Cumulative IRF (excluding the initial shock)
+    dfLp["CumIRF"] = dfLp["IRF"].cumsum() - dfLp.loc[0, "IRF"]
+
+    # Export
+    dfLp.to_excel(f"{country}-LocalProjections.xlsx")
+    
+    # Save to Excel - Rolling LP and IRFs
+    rollingDf = pd.DataFrame({
+        "IRF 1 TVP-ARMA": irf,
+        "CI90Lower": rhoLower,
+        "CI90Upper": rhoUpper,
+        "Sample rolling Autocorrelation": correl,
+        "Rolling LP 1-month ahead": LP["IRF1"]
+    })
+
+    # Export
+    rollingDf.to_excel(f"{country}-TV-LocalProjections.xlsx")

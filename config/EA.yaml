@@ -6,6 +6,7 @@ data:
   index: HICP
   level: 3
   headline_ticker: HICP.M.U2.Y.000000.4F0.INX
+  core_ticker: HICP.M.U2.Y.XEF000.4F0.INX
   price_url: https://data-api.ecb.europa.eu/service/data/HICP/M.U2.N..4D0.INX
   weight_url: https://data-api.ecb.europa.eu/service/data/HICP/A.U2.N...INW
   incomplete_tickers:
@@ -18,24 +19,14 @@ ismi:
   momentum_lags: 3
   inflation_lag: 1
 
-# persistence:
-#   model: rw # simple
-#   inflation_lag: 1
-#   estimate_mu: true
-#   estimate_rho_bar: true
-#   p_lag: 1
-#   q_lag: 0
-#   initial_params: [0.0017, 0.9300, 0.00185, 1] # mu, rho_bar, F, (phi if augmented), D and B
-#   startDate: "1998-01-01"
-
-
 persistence:
   model: arma # simple
   inflation_lag: 1
+  target: core
   estimate_mu: true
   estimate_rho_bar: true
   p_lag: 1
-  q_lag: 2
-  initial_params: [0.0017, 0.9300, -0.6314, -0.1598, 0.00185, 1] # mu, rho_bar, F, (phi if augmented), D and B
+  q_lag: 7
+  initial_params: [0.0014, 0.88, -0.81, 0.11, 0.05, 0.0065, -0.12, 0.32, -0.1212, 0.00185, 0.045] # mu, rho_bar, F, (phi if augmented), D and B
   startDate: "1998-01-01"
 

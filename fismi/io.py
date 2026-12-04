@@ -1,6 +1,8 @@
 from pathlib import Path
 import yaml
 import pandas as pd
+import json
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,14 +28,18 @@ def load_config(country):
     return config
 
 
-def save_input(country, prices, weights):
+def save_input(country, prices, weights, TVPSerie):
     """Save standardized input datasets"""
 
     folder = ROOT / "input"
     folder.mkdir(parents=True, exist_ok=True)
 
+    # ISMI
     prices.to_parquet(folder / f"{country.upper()}IPC.parquet")
     weights.to_parquet(folder / f"{country.upper()}Weights.parquet")
+    
+    # Persistence
+    TVPSerie.to_parquet(folder / f"{country.upper()}TVP-IPC.parquet")
 
     return folder
 
@@ -51,13 +57,9 @@ def load_input(country):
 
     prices = pd.read_parquet(folder / f"{country.upper()}IPC.parquet")
     weights = pd.read_parquet(folder / f"{country.upper()}Weights.parquet")
+    TVPSerie = pd.read_parquet(folder / f"{country.upper()}TVP-IPC.parquet")
 
-    return prices, weights
-
-
-import json
-import numpy as np
-
+    return prices, weights, TVPSerie
 
 def save_persistence(country, persistence):
     """Save persistence results and estimated parameters"""

@@ -31,7 +31,9 @@ def collect_jp(config):
     fileName = params["historical_weights"]
     mapping = params["mapping_coicop"]
     headline_series = params["headline_series"]
-    
+    core_series = params["core_series"]
+    target = config["persistence"]["target"]
+
     # 1. Upload historical weights since 2000 (saved earlier)
     dfW = pd.read_excel(fileName)
     weights = dfW.set_index("Date")
@@ -95,6 +97,8 @@ def collect_jp(config):
     
     # 5. Add headline CPI to prices
     headline = df[headline_series]
+    core = df[core_series]
+    prices.insert(0, "CORE",core)
     prices.insert(0, "HEADLINE",headline)
 
     # 6. Apply the seasonal adjustment filter
@@ -121,11 +125,21 @@ def collect_jp(config):
     
     # Get seasonally-adjusted HICP from SDW directly 
     prices_sa.index = prices.index
+    headline_sa = pd.DataFrame(prices_sa["HEADLINE"])
+    core_sa = pd.DataFrame(prices_sa["CORE"]) 
+    
+    # Drop Headline from prices_sa
+    prices_sa = prices_sa.drop(columns=["CORE"])
 
     # 7. Standardize and normalize
     prices, weights = prepare_data(prices_sa, weights)
     
-    return prices, weights
+    if target == "core":
+        TVPSerie = core_sa
+    else: 
+        TVPSerie = headline_sa
+        
+    return prices, weights, TVPSerie
 
 
 # ####################################################

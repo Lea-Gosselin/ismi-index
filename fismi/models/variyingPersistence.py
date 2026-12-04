@@ -14,11 +14,12 @@ def estimate_persistence(prices, config):
 
     params = config["persistence"]
     sDate = params["startDate"]
+    target = params["target"].upper()
     model_name = params["model"].lower()
     lag = params["inflation_lag"]
     
     # 1. Compute inflation on selected sample
-    headline = prices["HEADLINE"].dropna()
+    headline = prices[target].dropna()
     inflation = np.log(headline).diff(lag).dropna()
     inflation = inflation[inflation.index >= sDate]
     

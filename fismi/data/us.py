@@ -16,6 +16,7 @@ load_dotenv(ROOT / ".env")
 def collect_us(config):
     """
     Collect and prepare united states PCE indices and weights.
+    Collect the targeted index for TVP-ARMA computation of TVP.
 
     Returns
     -------
@@ -24,7 +25,10 @@ def collect_us(config):
     """
 
     params = config["data"] # fismi.io, load_config
+    target = config["persistence"]["target"]
     level = params["level"]
+    tickerHeadline = params["headline_series"]
+    tickerCore = params["core_series"]
     incomplete_tickers = params["incomplete_tickers"]
     api_key_bea = os.getenv(params["api_key_bea"])
     
@@ -73,13 +77,25 @@ def collect_us(config):
 
     # 4. Add headline PCE price index
     headline = price_raw.loc[
-        price_raw["SeriesCode"] == params["headline_series"]
+        price_raw["SeriesCode"] == tickerHeadline
     ]
 
     if headline.duplicated("TIME_PERIOD").any():
         raise ValueError("Duplicate headline observations")
 
     prices["HEADLINE"] = headline.set_index(
+        "TIME_PERIOD"
+    )["DataValue"]
+    
+    # 5. Get Core PCE series
+    core = price_raw.loc[
+        price_raw["SeriesCode"] == tickerCore
+    ]
+
+    if core.duplicated("TIME_PERIOD").any():
+        raise ValueError("Duplicate headline observations")
+
+    core = core.set_index(
         "TIME_PERIOD"
     )["DataValue"]
     
@@ -91,4 +107,10 @@ def collect_us(config):
     # 7. Standardize and normalize
     prices, weights = prepare_data(prices, weights)
     
-    return prices, weights
+    # 8. Pick the right serie for TVP-ARMA
+    if target == "core":
+        TVPSerie = core.to_frame(name="CORE")
+    else:
+        TVPSerie = headline.to_frame(name="HEADLINE")
+        
+    return prices, weights, TVPSerie

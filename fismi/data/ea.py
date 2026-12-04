@@ -21,16 +21,24 @@ def collect_ea(config):
     ROOT = Path(__file__).resolve().parents[2]
     params = config["data"] # fismi.io, load_config
     level = params["level"]
+    target = config["persistence"]["target"]
     incomplete_tickers = params["incomplete_tickers"]
     headline_ticker = params["headline_ticker"]
+    core_ticker = params["core_ticker"]
     price_url = params["price_url"]
     weight_url = params["weight_url"]
     
 
-    # 0. Download CVS monthly headline index
+    # 0. Download CVS monthly headline and core index
     cvsUrl = price_url.rsplit("/", 1)[0] + "/" + headline_ticker.split(".",1)[1]
     _, headline_price = query.getEcbData(
     cvsUrl
+    , colName="KEY", params=None
+    )
+    
+    cvsCoreUrl = price_url.rsplit("/", 1)[0] + "/" + core_ticker.split(".",1)[1]
+    _, core_price = query.getEcbData(
+    cvsCoreUrl
     , colName="KEY", params=None
     )
 
@@ -45,7 +53,7 @@ def collect_ea(config):
 
     # 1. Bis - Replace monthly Index by CVS monthly one
     raw_prices = raw_prices[~(raw_prices.KEY == "HICP.M.U2.N.000000.4D0.INX")] 
-    raw_prices = pd.concat([headline_price, raw_prices])
+    raw_prices = pd.concat([headline_price, core_price, raw_prices])
     
     # 2. Prepare monthly price indices
     p = raw_prices.copy()
@@ -97,6 +105,10 @@ def collect_ea(config):
         p["ICP_ITEM"].eq("000000")
         & p["KEY"].eq(headline_ticker)
     ].copy()
+    
+    core = p.loc[
+        p["KEY"].eq(core_ticker)
+    ].copy()
 
     # 6. Pivot monthly indices
     prices = selected.pivot(
@@ -105,12 +117,9 @@ def collect_ea(config):
         values="INX",
     )
 
-    headline = headline.set_index("TIME_PERIOD")["INX"]
-    prices.insert(0,"HEADLINE",headline)
-    
     # 7. Pivot annual weights
     w = w.loc[
-        w["ICP_ITEM"].isin(prices.columns.drop("HEADLINE"))
+        w["ICP_ITEM"].isin(prices.columns)
     ]
 
     annual_weights = w.pivot(
@@ -126,7 +135,6 @@ def collect_ea(config):
     # 8. Seasonal adjustment
     eng = matlab.engine.start_matlab()
 
-    
     # prices : pandas DataFrame avec TIME_PERIOD et les indices de prix
     dates = prices.index.strftime("%Y-%m-%d").tolist()
     cols = prices.columns.tolist()
@@ -148,9 +156,21 @@ def collect_ea(config):
     
     # Get seasonally-adjusted HICP from SDW directly 
     prices_sa.index = prices.index
+    
+    # Add already SA HICP data
+    headline = headline.set_index("TIME_PERIOD")["INX"]
+    prices_sa.insert(0,"HEADLINE",headline)
+    
 
     # 9. Standardize and normalize
     prices, weights = prepare_data(prices_sa, weights)
     
+    # 10. Pick the right TVP Serie
+    core = pd.DataFrame(core[["TIME_PERIOD","INX"]]).set_index("TIME_PERIOD")
 
-    return prices, weights
+    if target == "core":
+        TVPSerie = core
+    else:
+        TVPSerie = headline
+        
+    return prices, weights, TVPSerie

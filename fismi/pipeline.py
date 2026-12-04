@@ -34,13 +34,13 @@ def run_pipeline(country, step="all", refresh_data=False):
 
     # 1. Data
     if refresh_data or step == "data":
-        prices, weights = collect_data(country)
-        save_input(country, prices, weights)
+        prices, weights, TVPSerie = collect_data(country)
+        save_input(country, prices, weights, TVPSerie)
     else:
-        prices, weights = load_input(country)
+        prices, weights, TVPSerie = load_input(country)
 
     if step == "data":
-        return {"prices": prices, "weights": weights}
+        return {"prices": prices, "weights": weights, "TVPSerie": TVPSerie}
 
     outputs = {}
 
@@ -52,7 +52,7 @@ def run_pipeline(country, step="all", refresh_data=False):
 
     # 3. Persistence
     if step in {"persistence", "all"}:
-        persistence = estimate_persistence(prices, config)
+        persistence = estimate_persistence(TVPSerie, config)
         save_persistence(country, persistence)
         outputs["persistence"] = persistence
 

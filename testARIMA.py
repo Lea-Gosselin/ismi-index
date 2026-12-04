@@ -5,7 +5,8 @@ from fismi.models import kalAlgoRw
 import matplotlib.pyplot as plt
 from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
 from scipy.stats import norm
-from fismi.maths import rmse, rolling_largest_ar_root, adfSummary, residualDiagnostics
+from fismi.maths import rmse, rolling_largest_ar_root, adfSummary, residual_diagnostics, plot_residual_diagnostics
+
 from scipy.optimize import minimize
 import matplotlib.dates as mdates
 import statsmodels.api as sm 
@@ -31,30 +32,36 @@ import warnings
 # Select country
 BLEU = "#2B3A67"
 ORANGE = "#F6AE2D"
-country = "US"
+country = "UK"
 cMu = True
 cRho = True
 
 print(f"\n--- {country} ---")
 config = load_config(country)
+target = config["persistence"]["target"].upper()
 startDate = config["persistence"]["startDate"]
-prices, weights = load_input(country)
-
+_, _, prices = load_input(country)
+        
 # Resize on startDate
-# prices = prices[prices.index >= "1994-12-12"]
+prices = prices[prices.index >= startDate]
 
+# Glissement annuel
 inflationGa = np.log(
-    prices["HEADLINE"].dropna()
+    prices[target].dropna()
 ).diff(
     12
 ).dropna()
 
-# Glissement annuel
+# Variation mensuelle
 inflation = np.log(
-    prices["HEADLINE"].dropna()
+    prices[target].dropna()
 ).diff(
     1
 ).dropna().reindex(inflationGa.index)
+
+# # Inflation centrée (comme le model)
+# inflationGa = inflationGa - inflationGa.mean()
+# inflation = inflation - inflation.mean()
 
 # Dates
 dates = inflationGa.index
@@ -67,8 +74,8 @@ inflation_dict = {
 }
 
 periods = {
-    "1960–2026": ("1960-01-01", "2026-12-31"),
-    "1995–2026": ("1995-01-01", "2026-12-31")
+    "Full sample": ("1997-01-01", "2026-12-31"),
+    "2020–2026": ("2020-01-01", "2026-12-31")
 }
 
 lags = [1, 3, 6, 12, 24, 36]
@@ -183,7 +190,7 @@ ax1.plot(
 )
 
 ax1.axhline(0, color="black", lw=0.8, alpha=0.6)
-ax1.set_title("Year-on-year PCE inflation", loc="left",
+ax1.set_title("Year-on-year inflation", loc="left",
               fontsize=14, fontweight="bold", pad=12)
 # ax1.legend(loc="upper left", frameon=False, fontsize=14)
 
@@ -196,7 +203,7 @@ ax2.plot(
 )
 
 ax2.axhline(0, color="black", lw=0.8, alpha=0.6)
-ax2.set_title("Month-on-month PCE inflation", loc="left",
+ax2.set_title("Month-on-month inflation", loc="left",
               fontsize=14, fontweight="bold", pad=12)
 ax2.set_xlabel("")
 
@@ -227,7 +234,7 @@ for ax in (ax1, ax2):
     ax.tick_params(axis="x", labelrotation=45)
 
 fig.suptitle(
-    "United States",
+    country,
     fontsize=17,
     fontweight="bold"
 )
@@ -368,7 +375,7 @@ allSeriesArima = {}
 bestModels = {}
 IC = "BIC"
 
-for inf in ["MoM", "YoY","deltaYoY"]:
+for inf in ["MoM", "YoY", "deltaYoY"]:
 
     results = []
     series = Data[inf].dropna()
@@ -441,24 +448,24 @@ allSeriesArima["YoY"].loc[len(allSeriesArima["YoY"])] = {
     "NLL": -model.llf
 }
 
-bestModels['YoY',1,12] = model
+bestModels['YoY', 1, 12] = model
 
 # Residual diagnostics: meilleur modèle MoM et YoY (1,12)
 arimaModels = {
-    'MoM':bestModels[('MoM',bestMom['p'],bestMom['q'])],
-    'YoY':bestModels[('YoY', 1, 12)],
+    'MoM':bestModels[('MoM', bestMom.p, bestMom.q)],
+    'YoY':bestModels[('YoY', bestYoy.p, bestYoy.q)],
     # 'deltaYoY':bestModels[('deltaYoY',bestDeltaYoy['p'],bestDeltaYoy['q'])]
 }
 
 pOpt = {
-    'MoM': bestMom['p'],
-    'YoY': 1,
+    'MoM': bestMom.p,
+    'YoY': bestYoy.p,
     # 'deltaYoY':bestDeltaYoy['p']
 }
 
 qOpt = {
-    'MoM': bestMom['q'],
-    'YoY': 12,
+    'MoM': bestMom.q,
+    'YoY': bestYoy.q,
     # 'deltaYoY':bestDeltaYoy['q']
 }
 
@@ -473,6 +480,9 @@ for inf in arimaModels.keys():
     p_opt = pOpt[inf]
     q_opt = qOpt[inf]
     
+    # Summary
+    print(mod.summary())
+    
     # Start analysis... Some charts
     print("\n")
     print(f"Residual diagnostics for {inf}...")
@@ -485,8 +495,19 @@ for inf in arimaModels.keys():
     resid = mod.filter_results.standardized_forecasts_error[0]
     resid = np.asarray(resid)
     resid = resid[np.isfinite(resid)]
-    print(residualDiagnostics(resid))
+    results = residual_diagnostics(
+            z=resid,
+            p=p_opt,
+            q=q_opt
+        )
     
+    dfDiagnostics = pd.DataFrame.from_dict(
+            results,
+            orient="index",
+            columns=[f"ARMA(){p_opt},{q_opt}"]
+        )
+    print(dfDiagnostics.round(4))
+        
     # RMSE et NRMSE
     errors = np.asarray(mod.resid)
     rmse = np.sqrt(np.mean(errors**2))

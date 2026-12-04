@@ -29,6 +29,8 @@ def collect_uk(config):
     sheetWeights = params["weights"]["sheet"]
     startDate = params["startDate"]
     headline = params["headline_ticker"]
+    core = params["core_ticker"]
+    target = config['persistence']['target']
 
     # Same for all
     headers = {
@@ -75,6 +77,10 @@ def collect_uk(config):
 
     # 2. A) Sorting : only CPI INDEX series
     priceCols = ["Title", *df.columns[np.where(df.columns.str.match("CPI INDEX "))[0]]]
+    maskCore = df.iloc[0].astype("string").str.contains(core, regex=False, na=False) # Ajout de Core
+    colCore = df.loc[:, maskCore]
+    priceCols.append(colCore.columns[0])
+
     weightCols = ["Title", *df.columns[np.where(df.columns.str.match("CPI WEIGHTS "))[0]]]
     
     dfPrice = df[priceCols]
@@ -82,9 +88,10 @@ def collect_uk(config):
     # 2. B) Sorting : only filtered sub-classes indices
     dfPrice.columns=dfPrice.iloc[0,:]
     dfPrice = dfPrice.iloc[1:,:]
-    index =  np.where(dfPrice.columns.isin([*dfEcoicop["Indices"], "CDID", headline]))[0]
+    index =  np.where(dfPrice.columns.isin([*dfEcoicop["Indices"], "CDID", headline, core]))[0]
     dfPrice = dfPrice.iloc[:,index].dropna(subset=[dfPrice.iloc[:, index].columns[3]])
     dfPrice = dfPrice.rename(columns = {headline : "HEADLINE"})
+    dfPrice = dfPrice.rename(columns = {core : "CORE"})
     
     # 2. C) Monthly observations...
     idStart = np.where(dfPrice["CDID"].str.fullmatch(startDate))[0][0]
@@ -160,8 +167,19 @@ def collect_uk(config):
     
     # Get seasonally-adjusted HICP from SDW directly 
     prices_sa.index = prices.index
+    
+    # Drop Core SA CPI from s.a prices table
+    core = pd.DataFrame(prices_sa["CORE"])
+    headline = pd.DataFrame(prices_sa["HEADLINE"])
+    prices_sa = prices_sa.drop(columns=["CORE"])
 
     # 5. Standardize and normalize
     prices, weights = prepare_data(prices_sa, weights)
     
-    return prices, weights
+    # 6. Pick the right serie
+    if target == "core":
+        TVPSerie = core
+    else:
+        TVPSerie = headline
+    
+    return prices, weights, TVPSerie

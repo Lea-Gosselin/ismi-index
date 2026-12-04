@@ -372,8 +372,43 @@ def rmse(act,fit):
     rmse = np.sqrt(meanSquaredError)
     return rmse
 
-# Projections
-def localProjections(Y, X, h=np.arange(61)):
+
+def localProjections(inflation, p=12, h=np.arange(13)):
+
+    inflation = inflation.copy().sort_index()
+    H = int(max(h))
+
+    # ========================================================
+    # 1. Prepare dependent variables
+    # ========================================================
+
+    Y = pd.DataFrame({
+        horz: inflation.shift(-horz)
+        for horz in range(H + 1)
+    })
+
+    # ========================================================
+    # 2. Prepare explanatory variables
+    # ========================================================
+
+    X = pd.DataFrame({
+        "Inflation": inflation,
+        "Constant": 1.0
+    })
+
+    for j in range(1, p + 1):
+        X[f"Inflation_L{j}"] = inflation.shift(j)
+
+    # Common estimation sample across horizons
+    valid = Y.notna().all(axis=1) & X.notna().all(axis=1)
+
+    Y = Y.loc[valid]
+    X = X.loc[valid]
+
+    # ========================================================
+    # 3. Local projections
+    # ========================================================
+
     coefs = []
     Err = []
     IC90 = []
@@ -382,26 +417,85 @@ def localProjections(Y, X, h=np.arange(61)):
     SDMinus = []
 
     for horz in h:
-        y = Y.iloc[:, horz].values
 
-        # OLS 
+        y = Y[horz].values
+
+        # OLS with Newey-West standard errors (robust to auto-correlation)
         model = sm.OLS(y, X.values).fit(
-        # cov_type="HAC",
-        # cov_kwds={"maxlags": max(1, horz)}
-        ).get_robustcov_results(cov_type='HAC', maxlags=max(1, horz))
+            cov_type="HAC",
+            cov_kwds={"maxlags": max(1, horz)}
+        )
+
         coef = model.params
 
-        # Contemporaneous coefficient
+        # Contemporaneous inflation coefficient
         B0 = coef[0]
         seB0 = model.bse[0]
 
         coefs.append(coef)
         Err.append(model.resid)
 
+        # 90% confidence interval
         IC10.append(B0 - 1.645 * seB0)
         IC90.append(B0 + 1.645 * seB0)
-        SDMinus.append(B0 - 1 * seB0)
-        SDPlus.append(B0 + 1 * seB0)
-        
-    finalCoefs = pd.DataFrame(coefs, columns=X.columns)
+
+        # One standard error bands
+        SDMinus.append(B0 - seB0)
+        SDPlus.append(B0 + seB0)
+
+    # ========================================================
+    # 4. Outputs
+    # ========================================================
+
+    finalCoefs = pd.DataFrame(
+        coefs,
+        columns=X.columns,
+        index=h
+    )
+
+    finalCoefs.index.name = "Horizon"
+
     return finalCoefs, IC10, IC90, SDPlus, SDMinus
+
+
+def rollingLocalProjections(
+    inflation,
+    window=60,
+    p=6,
+    h=np.array([1]) # IRF 1 uniquement to compare with TVP-ARMA
+):
+
+    inflation = inflation.sort_index()
+    results = []
+
+    for t in range(window - 1, len(inflation)):
+
+        # Rolling estimation sample
+        sample = inflation.iloc[
+            t - window + 1:t + 1
+        ]
+
+        # Local projections
+        coefs, IC10, IC90, SDPlus, SDMinus = (
+            localProjections(sample, p=p, h=h)
+        )
+
+        IRF = coefs["Inflation"]
+
+        row = {
+            "Date": inflation.index[t]
+        }
+
+        for i, horz in enumerate(h):
+
+            row[f"IRF{horz}"] = IRF.loc[horz]
+            row[f"Lower{horz}"] = IC10[i]
+            row[f"Upper{horz}"] = IC90[i]
+            row[f"SDPlus{horz}"] = SDPlus[i]
+            row[f"SDMinus{horz}"] = SDMinus[i]
+
+        row["CumIRF"] = IRF.loc[IRF.index > 0].sum()
+
+        results.append(row)
+
+    return pd.DataFrame(results).set_index("Date")
