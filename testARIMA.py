@@ -32,7 +32,7 @@ import warnings
 # Select country
 BLEU = "#2B3A67"
 ORANGE = "#F6AE2D"
-country = "UK"
+country = "JP"
 cMu = True
 cRho = True
 

@@ -134,8 +134,14 @@ def collect_jp(config):
     # 7. Standardize and normalize
     prices, weights = prepare_data(prices_sa, weights)
     
-    if target == "core":
+    if target == "core":        
+        # Valeurs étranges (trop) extrêmes
+        outliers = ["2014-03-01","2014-04-01", "2021-03-01","2021-04-01"]
+        
         TVPSerie = core_sa
+        TVPSerie[outliers] = np.nan
+        TVPSerie.ffill()
+        
     else: 
         TVPSerie = headline_sa
         

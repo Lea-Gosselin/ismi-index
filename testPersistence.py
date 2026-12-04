@@ -26,7 +26,7 @@ load_dotenv(ROOT / ".env")
 
 # ["US", "EA", "UK", "JP"]
 
-for country in ["UK"]:
+for country in ["JP"]:
     config = load_config(country)
     params = config["data"] 
     target = config["persistence"]["target"].upper()
