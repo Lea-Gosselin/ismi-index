@@ -366,8 +366,8 @@ def optNegLogLike(
     bounds += [(-0.99, 0.99)] * q
 
     bounds += [
-        (1e-8, None),
-        (1e-8, None)
+        (1e-3, None),
+        (1e-2, None)
     ]
 
     constraints = [

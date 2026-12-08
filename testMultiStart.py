@@ -1,7 +1,7 @@
 from fismi.io import load_input, load_config
 import numpy as np
 import pandas as pd
-from fismi.models import kalAlgoRw
+from fismi.models import kalAlgoArma
 import matplotlib.pyplot as plt
 from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
 from scipy.stats import norm
@@ -23,24 +23,27 @@ import warnings
 ########################################################
 # Settings
 # Select country
-country = "US"
+country = "JP"
 cMu = True
 cRho = True
 
 print(f"\n--- {country} ---")
 config = load_config(country)
 startDate = config["persistence"]["startDate"]
-prices, weights = load_input(country)
-
-inflationGa = np.log(
-    prices["HEADLINE"].dropna()
-).diff(
-    config["persistence"]["inflation_lag"]
-).dropna()
+target = config["persistence"]["target"].upper()
+qLag = config["persistence"]["q_lag"]
+_, _, prices = load_input(country)
 
 # Glissement annuel
+inflationGa = np.log(
+    prices[target].dropna()
+).diff(
+    12
+).dropna()
+
+# Mensuel
 inflation = np.log(
-    prices["HEADLINE"].dropna()
+    prices[target].dropna()
 ).diff(
     1
 ).dropna().reindex(inflationGa.index)
@@ -50,34 +53,37 @@ dates = inflationGa.index
 
 ########################################################
 # Multi start
-rng = np.random.default_rng(42)
+rng = np.random.default_rng(42) # Seed
 inflation = inflation.to_numpy()
 
 runs = []
 
 for i in range(100):
     x0 = np.array([
-        rng.uniform(-0.01, 0.01),       # mu
-        rng.uniform(-0.99, 0.99),       # rho_bar
-        rng.uniform(1e-6, 0.5),        # D
-        rng.uniform(1e-6, 0.5)         # B
+    rng.uniform(-0.01, 0.01),                  # mu
+    rng.uniform(-0.99, 0.99),                  # rho_bar
+    *rng.uniform(-0.99, 0.99, size=qLag),      # phi_1, ..., phi_qLag
+    rng.uniform(1e-6, 0.5),                    # D
+    rng.uniform(1e-6, 0.5),                    # B
     ])
 
     try:
-        res = kalAlgoRw.optNegLogLike(
+        res = kalAlgoArma.optNegLogLike(
             x0,
             inflation,
             cMu=cMu,
             cRho=cRho
         )
 
-        nll = kalAlgoRw.kalman_filter_inflation(
+        nll = kalAlgoArma.kalman_filter_inflation(
             res.x,
             inflation,
             cMu=cMu,
             cRho=cRho,
             return_loglik=True
         )
+        
+        mu, rho_bar, *phi, D, B = res.x
 
         runs.append({
             "run": i,
@@ -85,11 +91,12 @@ for i in range(100):
             "message": res.message,
             "objective": res.fun,
             "loglik": -res.fun,
-            "mu": res.x[0],
-            "rho_bar": res.x[1],
-            "D": res.x[2],
-            "B": res.x[3],
-            "lambda": (res.x[2] / res.x[3]) ** 2
+            "mu": mu,
+            "rho_bar": rho_bar,
+            **{f"phi_{j}": value for j, value in enumerate(phi, start=1)},
+            "D": D,
+            "B": B,
+            "lambda": (D / B) ** 2,
         })
 
     except (ValueError, FloatingPointError, OverflowError):
@@ -101,13 +108,12 @@ dfMultiStart = dfMultiStart.sort_values(
     "objective"
 ).reset_index(drop=True)
 
-
 ########################################################
 # Do several different initial parameters lead to the same NLL ?
 successful = dfMultiStart.loc[(dfMultiStart["success"]==True)]
 
 # Plot the distribution of each parameter
-params = ["mu", "rho_bar", "D", "B", "lambda"]
+params = ["mu", "rho_bar", *[f"phi_{j}" for j in range(1, qLag + 1)], "D", "B", "lambda"]
 
 # Best solution according to the objective function
 best = successful.loc[successful["objective"].idxmin()]
@@ -147,27 +153,25 @@ plt.show()
 
 
 # Plot some of the successful results...
-params = ["mu", "rho_bar", "D", "B"]
 x0 = successful[params].iloc[0].values
 
-result = kalAlgoRw.kalman_filter_inflation(
+df = kalAlgoArma.kalman_filter_inflation(
     x0,
     inflation,
     cMu=cMu,
     cRho=cRho,
     return_loglik=False
 )
-
-df = pd.DataFrame(result)
-df.index = dates[-df.shape[0]:]
+T = len(df["Y"])
+dateStr = dates[-T:]
 
 # 1. Observed vs fitted inflation
 rMse = rmse(df["Y"], df["FittedY"])
 fig, ax = plt.subplots(figsize=(16, 5))
 
-ax.plot(df.index, df["Y"] * 100,
+ax.plot(dateStr, df["Y"] * 100,
         color="darkgrey", label="Observed inflation")
-ax.plot(df.index, df["FittedY"] * 100,
+ax.plot(dateStr, df["ForecastY"] * 100,
         color="darkblue", label=f"Fitted inflation ({rMse*100:.2f} pp)")
 
 ax.set_ylabel("Inflation (%)")
@@ -184,13 +188,13 @@ alpha=0.90
 z = norm.ppf(alpha)  # 90% bilateral confidence interval
 
 RhoFiltered = df["Rho"]
-std = np.sqrt(df["forecastVarState"])
+std = np.sqrt(df["forecastVarState"][:,0,0])
 
 df["RhoLower90"] = (RhoFiltered) - z * std
 df["RhoUpper90"] = (RhoFiltered) + z * std
 
 ax.fill_between(
-    df.index,
+    dateStr,
     df["RhoLower90"],
     df["RhoUpper90"],
     color="grey",
@@ -199,7 +203,7 @@ ax.fill_between(
     label=f"{alpha*100:.0f}% confidence interval"
 )
 
-ax.plot(df.index, RhoFiltered,
+ax.plot(dateStr, RhoFiltered,
         color="orange",
         label=r"Filtered $\rho_t$")
 
@@ -215,7 +219,7 @@ plt.show()
 
 # Probability that persistence exceeds its long-run mean
 rhoBar = x0[1]
-z = (df["Rho"] - 1) / np.sqrt(df["filteredVarState"])
+z = (df["Rho"] - 1) / np.sqrt(df["filteredVarState"][:,0,0])
 probHighPersistence = norm.cdf(z)
 df["probHighPersistence"] = probHighPersistence
 
@@ -225,7 +229,7 @@ fig, axes = plt.subplots(
 
 # Filtered persistence
 axes[0].plot(
-    df.index, df["Rho"],
+    dateStr, df["Rho"],
     color="darkblue", label="Filtered persistence"
 )
 
@@ -240,7 +244,7 @@ axes[0].grid(alpha=0.2)
 
 # Probability
 axes[1].plot(
-    df.index, df["probHighPersistence"],
+    dateStr, df["probHighPersistence"],
     color="darkorange",
     label=r"$P(\hat \rho_{t|t} > 1)$"
 )
@@ -260,7 +264,7 @@ plt.show()
 
 # Plot with ISMI...
 dfIsmi = pd.read_parquet(f"/Users/lea_gosselin/GitRepo/ismi-index/results/{country}Ismi.parquet")
-df["ISMI"] = dfIsmi["ISMI"].reindex(df.index)
+df["ISMI"] = dfIsmi["ISMI"].reindex(dateStr)
 
 df["InflationRegime"] = np.select(
     [
@@ -286,9 +290,9 @@ cFiltered = x0[0]*(1-RhoFiltered)
 fig, ax = plt.subplots(
     figsize=(16, 8)
 )
-ax.plot(df.index, df["Y"] * 100,
+ax.plot(dateStr, df["Y"] * 100,
             color="darkgrey", label="Monthly inflation")
-ax.plot(df.index, cFiltered * 100,
+ax.plot(dateStr, cFiltered * 100,
             color="orange", label=r"Filtered time-varying constant $c_{t|t-1} = \mu (1-\rho_{t|t-1})$")
 
 ax.legend()
@@ -296,7 +300,7 @@ ax.grid(alpha=0.3)
 
 
 # Etude des erreurs...
-errors = df["Err"].to_numpy()
+errors = df["Err"]
 
 print("Mean innovation:", np.mean(errors))
 print("Innovation std:", np.std(errors))
@@ -304,7 +308,7 @@ print("RMSE forecast:", rmse(df["Y"], df["ForecastY"]))
 
 fig, ax = plt.subplots(figsize=(16, 4))
 
-ax.plot(df.index, errors * 100, color="darkblue")
+ax.plot(dateStr, errors * 100, color="darkblue")
 ax.axhline(0, color="black", linestyle="--")
 ax.axhline(np.mean(errors) * 100,
            color="red", linestyle=":",
@@ -321,7 +325,7 @@ plt.show()
 # Standardized one-step-ahead Kalman innovations
 z = (
     np.asarray(df["Err"])
-    / np.sqrt(np.asarray(df["forecastVarY"]))
+    / np.sqrt(np.asarray(df["forecastVarY"][:,0,0]))
 )
 
 # ACF and PACF
@@ -384,91 +388,112 @@ print(
 
 
 # Test profilé
-names = ["mu", "rho_bar", "D", "B"]
-N = len(names) # Number of parameters
-K = 40
-
-bounds = [
-    (-0.01, 0.01),
-    (-0.99, 0.99),
-    (0.0001, 0.05),
-    (1e-4, 1) #     (1e-6, 0.5)
+param_names = [
+    "mu",
+    "rho_bar",
+    *[f"phi_{j}" for j in range(1, qLag + 1)],
+    "D",
+    "B",
 ]
 
-# Without any constraint... Run KL and MLE 
+bounds = [
+    (-0.01, 0.01),                # mu
+    (-0.99, 0.99),                # rho_bar
+    *([(-0.99, 0.99)] * qLag),    # phi_1, ..., phi_qLag
+    (1e-3, 0.5),                  # D
+    (1e-2, 0.5),                  # B
+]
+
+N = len(param_names)
+K = 40
+
+# Meilleure solution admissible du multistart
+best = valid.loc[valid["objective"].idxmin()]
+theta_hat = best[param_names].to_numpy(dtype=float)
+
+
 def nll(theta):
-    return kalAlgoRw.kalman_filter_inflation(
+    # Cette fonction doit renvoyer la NÉGATIVE log-vraisemblance.
+    return kalAlgoArma.kalman_filter_inflation(
         theta, inflation,
         cMu=True, cRho=True,
-        return_loglik=True
+        return_loglik=True,
     )
 
-# For each parameter j
-def profile_parameter(j, grid, theta_start):
 
-    other = [k for k in range(N) if k != j] # Index of all other parameters (that are kept fixed)
-    bounds_other = [bounds[k] for k in other]
-
+def profile_parameter(j, grid, theta_hat):
+    other = np.arange(N) != j
+    bounds_other = [bound for k, bound in enumerate(bounds) if k != j]
     rows = []
 
-    # We compute the NLL keeping all parameters but the j-iest fixed. Parameter j 
     for value in grid:
+        # Seul theta[j] reste fixé pendant la minimisation.
+        theta = theta_hat.copy()
+        theta[j] = value
 
         def objective_profile(x):
-            theta = np.empty(5)
-            theta[j] = value
             theta[other] = x
             return nll(theta)
 
         res = minimize(
             objective_profile,
-            theta_start[other],
+            x0=theta_hat[other],
             method="L-BFGS-B",
-            bounds=bounds_other
+            bounds=bounds_other,
         )
 
         rows.append({
             "value": value,
             "nll": res.fun,
-            "success": res.success
+            "success": res.success,
+            "message": res.message,
         })
 
     return pd.DataFrame(rows)
 
-# Best admissible solution, in parameter order
-theta_hat = valid.iloc[0][names].to_numpy(dtype=float)
 
-fig, axes = plt.subplots(2, 2, figsize=(16, 9))
+# Deux graphiques par ligne, quel que soit qLag
+ncols = 2
+nrows = (N + ncols - 1) // ncols
+fig, axes = plt.subplots(
+    nrows, ncols, figsize=(14, 3.8 * nrows), squeeze=False
+)
 
 profile = {}
-xFinal = []
-for j, name in enumerate(names):
-    # For each parameter (Mu, RhoBar...) we define 
-    grid = np.linspace(
-        bounds[j][0],
-        bounds[j][1],
-        K
-    )
+nll_hat = nll(theta_hat)
 
-    profile[name] = profile_parameter(j, grid, theta_hat)
+for j, name in enumerate(param_names):
+    lower, upper = bounds[j]
+
+    # D et B sont positifs et peuvent être proches de zéro.
+    if name in ("D", "B"):
+        grid = np.geomspace(lower, upper, K)
+    else:
+        grid = np.linspace(lower, upper, K)
+
+    # Inclut exactement le MLE, même s'il tombe entre deux points.
+    grid = np.unique(np.append(grid, theta_hat[j]))
+
+    df = profile_parameter(j, grid, theta_hat)
+    df["delta_nll"] = df["nll"] - nll_hat
+    profile[name] = df
 
     ax = axes.flat[j]
+    ax.plot(df["value"], df["delta_nll"].where(df["success"]))
+    ax.axvline(theta_hat[j], color="red", linestyle="--", label="MLE")
+    ax.axhline(0, color="grey", linewidth=0.8)
 
-    ax.plot(profile[name]["value"], profile[name]["nll"])
-    ax.axvline(theta_hat[j], color="red", linestyle="--")
+    if name in ("D", "B"):
+        ax.set_xscale("log")
 
     ax.set_title(name)
-    ax.set_xlabel("Fixed parameter value")
-    ax.set_ylabel("Profile negative log-likelihood")
+    ax.set_xlabel("Valeur du paramètre fixé")
+    ax.set_ylabel("NLL profilée − NLL du MLE")
     ax.grid(alpha=0.3)
-    
-    # Store values corresponding to lowest likelihood
-    minVal = profile[name].sort_values(by="nll",ascending=True).iloc[0,0]
-    xFinal.append(minVal)
+    ax.legend()
 
-# axes.flat[-1].axis("off")
+for ax in list(axes.flat)[N:]:
+    ax.set_visible(False)
 
 plt.tight_layout()
 plt.show()
-
-

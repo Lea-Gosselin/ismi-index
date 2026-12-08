@@ -26,7 +26,7 @@ load_dotenv(ROOT / ".env")
 
 # ["US", "EA", "UK", "JP"]
 
-for country in ["JP"]:
+for country in ["US"]:
     config = load_config(country)
     params = config["data"] 
     target = config["persistence"]["target"].upper()
@@ -37,9 +37,11 @@ for country in ["JP"]:
     model_name = config['persistence']['model']
     
     print(f"\n--- {country} ---")
-    _, _, prices = load_input(country)
+    headPrices, _, prices = load_input(country)
 
     pi = np.log(prices.loc[prices.index >= startDate, target]).diff(inf_lag).dropna()
+    headlineY = np.log(headPrices.loc[headPrices.index >= startDate, "HEADLINE"]).diff(12).dropna()
+    headlineM = np.log(headPrices.loc[headPrices.index >= startDate, "HEADLINE"]).diff(1).dropna()
 
     ## 1) Estimate an ARMA(p,q) on the full sample
     model = ARIMA(
