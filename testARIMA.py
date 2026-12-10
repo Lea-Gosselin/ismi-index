@@ -32,15 +32,15 @@ import warnings
 # Select country
 BLEU = "#2B3A67"
 ORANGE = "#F6AE2D"
-country = "JP"
+country = "US"
 cMu = True
 cRho = True
 
 print(f"\n--- {country} ---")
 config = load_config(country)
-target = config["persistence"]["target"].upper()
-startDate = config["persistence"]["startDate"]
-_, _, prices = load_input(country)
+target = "HEADLINE" # config["persistence"]["target"].upper()
+startDate = "2002-01-01" # config["persistence"]["startDate"]
+prices, _, corePrices = load_input(country)
         
 # Resize on startDate
 prices = prices[prices.index >= startDate]
@@ -389,7 +389,7 @@ for inf in ["MoM", "YoY", "deltaYoY"]:
                 model = ARIMA(
                     series,
                     order=(p, 0, q),
-                    trend="c",
+                    trend="n",
                     enforce_stationarity=True,
                     enforce_invertibility=True
                 ).fit()
@@ -454,19 +454,19 @@ bestModels['YoY', 1, 12] = model
 arimaModels = {
     'MoM':bestModels[('MoM', bestMom.p, bestMom.q)],
     'YoY':bestModels[('YoY', bestYoy.p, bestYoy.q)],
-    # 'deltaYoY':bestModels[('deltaYoY',bestDeltaYoy['p'],bestDeltaYoy['q'])]
+    'deltaYoY':bestModels[('deltaYoY',bestDeltaYoy.p,bestDeltaYoy.q)]
 }
 
 pOpt = {
     'MoM': bestMom.p,
     'YoY': bestYoy.p,
-    # 'deltaYoY':bestDeltaYoy['p']
+    'deltaYoY':bestDeltaYoy.p
 }
 
 qOpt = {
     'MoM': bestMom.q,
     'YoY': bestYoy.q,
-    # 'deltaYoY':bestDeltaYoy['q']
+    'deltaYoY':bestDeltaYoy.q
 }
 
 window = 120

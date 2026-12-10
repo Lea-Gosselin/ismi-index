@@ -23,11 +23,6 @@ def estimate_persistence(prices, config):
     inflation = np.log(headline).diff(lag).dropna()
     inflation = inflation[inflation.index >= sDate]
     
-    ### JP TEST
-    inflation.loc[["2014-04-01", "2021-04-01"]] = np.nan
-    inflation = inflation.ffill()
-    ### JP TEST
-    
     # 2. Select model
     models = {
         "simple": kalAlgoSimple,
