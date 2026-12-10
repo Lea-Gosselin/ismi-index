@@ -1,28 +1,132 @@
-from fismi.io import load_input, save_persistence, load_config
-from fismi.models import estimate_persistence
-from fismi.maths import rmse, localProjections, rollingLocalProjections
-import matplotlib.pyplot as plt
-import matplotlib.pyplot as plt
-from matplotlib.ticker import AutoMinorLocator
-from fismi.maths import residual_diagnostics, plot_residual_diagnostics
-import pandas as pd
-from dateutil.relativedelta import relativedelta
-import numpy as np
-import matplotlib.dates as mdates
-from scipy.stats import norm
-import statsmodels.api as sm 
-import os
+import argparse
 from datetime import datetime
-from fismi.data import query
-from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
-from statsmodels.stats.diagnostic import acorr_ljungbox
-from statsmodels.tsa.arima.model import ARIMA
 from pathlib import Path
 
-# Path
-ROOT = Path(__file__).resolve().parents[0]
+import numpy as np
+import pandas as pd
+from dateutil.relativedelta import relativedelta
 
-for country in ["US"]:
+ROOT = Path(__file__).resolve().parent
+
+
+def ols(train, variables, cible): # AR
+    beta, _, _, _ = np.linalg.lstsq(train[variables], train[cible], rcond=None)
+    return beta
+
+def compareForecast(d, irfRaw, test="2019-01"):
+
+    """Tous les modèles reposent sur les prévisions d'inflation mensuelles. Cumulées. MoM et YoY en 100 dif. log. de prix."""
+    """d = Data doit comprendre : Head. Mom, Head. Yoy, Ismi, IRF(1)"""
+
+    d = d.sort_index().asfreq("MS").loc["2002-01":]
+    y, m, ismi, irf = (d[c] for c in ["Head. YoY", "Head. MoM", "ISMI", "TVP-ARMA IRF(1)"])
+
+    # On vérifie la relation comptable entre MoM et YoY ; bloquant pour poursuivre sinon
+    if ((m.rolling(12).sum() - y).abs() > 1e-5).any():
+        raise ValueError("Vérifier la cohérence MoM / YoY headline.")
+
+    mediane = irfRaw.sort_index().loc["2002-01":].shift(1).expanding(min_periods=24).median().reindex(d.index) # Threshold
+    haut = (irf > mediane).astype(float).where(irf.notna() & mediane.notna())
+    positif = (ismi > 0).astype(float).where(ismi.notna())
+    signaux = pd.DataFrame(
+        dict(ISMI=ismi, IRF=irf, mediane=mediane,
+             haut=haut, positif=positif, interaction=haut*positif)
+        )
+    ar_data = pd.DataFrame(dict(const=1., m=m, lagged=m.shift(-1))).loc["2004-01":].dropna()
+    ar_vars = ["const", "m"]
+    ar_is = ols(ar_data, ar_vars, "lagged") # x_{t+1} = c + b x_{t} + e_t
+    lignes = []
+
+    for h in (1, 3, 6, 12):
+        base = pd.DataFrame({"const": 1.}, index=d.index)
+
+        # Regressors of the historical "Synthèse 2002" direct benchmark.
+        base["mom"] = m
+        base["mom_lag1"] = m.shift(1)
+        base["mom_mean3"] = m.rolling(3).mean()
+        base["y"] = y
+
+        b = list(base)
+
+        specs = {"Direct cumul. AR": b, "ISMI": b + ["ISMI"],
+                "Median Filter": b + ["haut"],
+                "Regimes": b + ["ISMI", "positif", "haut", "interaction"]}
+
+        # Cible future et inflation déjà acquise à la date d'origine
+        acquis = m.rolling(12-h).sum() if h < 12 else 0.
+        obs = base.join(signaux).assign(
+            cumul=m.rolling(h).sum().shift(-h), # Cumul (obs.) \pi_{t+1} + \pi_{t+2} ... + \pi_{t+h} LHS eq. Direct
+            acquis=acquis,                      # Acquis d'inflation YoY en t avec horizon h 100 Log (P_t / P_{t+h-12})
+            realised=y.shift(-h),               # YoY réalisé forward-shifted pour le calcul des erreurs de prévision
+            start=m                             # MoM contemporain
+        ).loc["2004-01":].dropna()
+        directs_is = {nom: ols(obs, x, "cumul") for nom, x in specs.items()} # C(h)_t = c + \sum_i^h b_i x_{t-i} + e_t
+
+        for t, row in obs.iterrows():
+            for periode in ("In-sample", "OOS"):
+                if periode == "In-sample":
+                    ar, directs = ar_is, directs_is
+                else:
+                    if t < datetime.strptime(test, "%Y-%m"):
+                        continue
+                    # En t, seules les lignes s < t sont disponibles.
+                    train_ar = ar_data.loc[ar_data.index < t]
+                    ar = ols(train_ar, ar_vars, "lagged")
+
+                    # La ligne directe datée s utilise le cumul de s+1 à s+h.
+                    derniere_origine = t.to_period("M") - h
+                    train = obs.loc[obs.index.to_period("M") <= derniere_origine]
+                    directs = {
+                        nom: ols(train, x, "cumul")
+                        for nom, x in specs.items()
+                    }
+
+                # AR(1) mensuel : partir de m_t, prévoir chaque MoM et les sommer.
+                c, b = ar
+                mom_prevu = row["start"]
+                cumul_ar = 0.0
+
+                for _ in range(h):
+                    mom_prevu = c + b * mom_prevu
+                    cumul_ar += mom_prevu
+
+                ligne = {
+                    "Period": periode if periode == "In-sample" else f"OOS {test}",
+                    "Horizon": h,
+                    "Origin": t,
+                    "Cible": t + relativedelta(months=h),
+                    "Realised": row["realised"],
+                    "AR(1)": row["acquis"] + cumul_ar,
+                }
+
+                # Chaque régression directe prévoit déjà le cumul entier.
+                for nom, x in specs.items():
+                    cumul_direct = row[x].to_numpy(dtype=float) @ directs[nom]
+                    ligne[nom] = row["acquis"] + cumul_direct
+
+                lignes.append(ligne)
+
+    MODELES = ["AR(1)", "Direct cumul. AR", "ISMI", "Median Filter", "Regimes"]
+    previsions = pd.DataFrame(lignes)
+    erreurs = previsions[MODELES].sub(previsions["Realised"], axis=0)
+    groupes = [previsions["Period"], previsions["Horizon"]]
+    rmse = erreurs.pow(2).groupby(groupes).mean().pow(0.5)
+    tableau = rmse.add_prefix("RMSE ")
+    tableau.insert(0, "N", erreurs.groupby(groupes).size())
+
+    for ref in MODELES[:2]:
+        gains = 100 * (1 - rmse.div(rmse[ref].replace(0, np.nan), axis=0))
+        tableau = tableau.join(gains.drop(columns=ref).add_suffix(f" : gain % vs {ref}"))
+
+    return tableau.reset_index(), previsions, signaux
+
+
+def run_us(country="US"):
+    from fismi.io import load_config, load_input
+    from fismi.maths import localProjections, rmse, rollingLocalProjections
+    from scipy.stats import norm
+    import matplotlib.pyplot as plt
+
     config = load_config(country)
     params = config["data"] 
     target = config["persistence"]["target"].upper()
@@ -37,8 +141,8 @@ for country in ["US"]:
     headPrices, _, prices = load_input(country)
 
     pi = np.log(prices.loc[prices.index >= startDate, target]).diff(inf_lag).dropna()
-    headlineY = np.log(headPrices.loc[headPrices.index >= startDate, "HEADLINE"]).diff(12).dropna()
-    headlineM = np.log(headPrices.loc[headPrices.index >= startDate, "HEADLINE"]).diff(1).dropna()
+    headlineY = 100 * np.log(headPrices["HEADLINE"].sort_index()).diff(12).dropna()
+    headlineM = 100 * np.log(headPrices["HEADLINE"].sort_index()).diff(1).dropna()
 
     # Load results
     df = pd.read_parquet(ROOT / folder / f"{country}Persistence.parquet")
@@ -164,117 +268,20 @@ for country in ["US"]:
     print(f"{len(metrics)} mois communs")
     print(corr_matrix.round(3))
     
-    # Tests de prévision, In-Sample et OOS, headline YoY depuis 2002    
-    
-    def ols(train, variables, cible): # AR
-        beta, _, _, _ = np.linalg.lstsq(train[variables], train[cible], rcond=None)
-        return beta
-    
-    def compareForecast(d, irfRaw, test="2019-01"):
-        
-        """Tous les modèles reposent sur les prévisions d'inflation mensuelles. Cumulées. MoM et YoY en 100 dif. log. de prix."""
-        """d = Data doit comprendre : Head. Mom, Head. Yoy, Ismi, IRF(1)"""
-        
-        y, m, ismi, irf = (d[c] for c in d.columns)
-        
-        # On vérifie la relation comptable entre MoM et YoY ; bloquant pour poursuivre sinon 
-        if ((m.rolling(12).sum() - y).abs() > 1e-5).any():
-            raise ValueError("Vérifier la cohérence MoM / YoY headline.")
-        
-        mediane = irfRaw.shift(1).expanding(min_periods=24).median().reindex(d.index) # Threshold 
-        haut = (irf > mediane).astype(float).where(irf.notna() & mediane.notna())
-        positif = (ismi > 0).astype(float).where(ismi.notna())
-        signaux = pd.DataFrame(
-            dict(ISMI=ismi, IRF=irf, mediane=mediane,
-                 haut=haut, positif=positif, interaction=haut*positif)
-            )
-        ar_data = pd.DataFrame(dict(const=1., m=m, lagged=m.shift(-1))).dropna()
-        ar_vars = ["const", "m"]
-        ar_is = ols(ar_data, ar_vars, "lagged") # x_{t+1} = c + b x_{t} + e_t
-        lignes = []
+    forecast_data = pd.concat([headlineY.rename("Head. YoY"), headlineM.rename("Head. MoM"),
+                               ismi.rename("ISMI"), irf1.rename("TVP-ARMA IRF(1)")], axis=1)
+    return compareForecast(forecast_data, irf1)
 
-        for h in (1, 3, 6, 12):
-            base = pd.DataFrame({"const": 1.}, index=d.index)
-            
-            for i in range(h):
-                base[f"m_lag{i}"] = m.shift(i)
-                
-            if h < 12:  # Pour h=12, y est exactement la somme des 12 MoM donc pas besoin de l'inclure 2 fois
-                base["y"] = y
-                
-            b = list(base)
-            
-            specs = {"Direct cumul. AR": b, "ISMI": b + ["ISMI"],
-                    "Median Filter": b + ["IRF"],
-                    "Regimes": b + ["positif", "haut", "interaction"]}
-            
-            # Cible future et inflation déjà acquise à la date d'origine
-            acquis = m.rolling(12-h).sum() if h < 12 else 0.
-            obs = base.join(signaux).assign(
-                cumul=m.rolling(h).sum().shift(-h), # Cumul (obs.) \pi_{t+1} + \pi_{t+2} ... + \pi_{t+h} LHS eq. Direct
-                acquis=acquis,                      # Acquis d'inflation YoY en t avec horizon h 100 Log (P_t / P_{t+h-12})
-                realised=y.shift(-h),               # YoY réalisé forward-shifted pour le calcul des erreurs de prévision
-                start=m                             # MoM contemporain
-            ).dropna()
-            directs_is = {nom: ols(obs, x, "cumul") for nom, x in specs.items()} # C(h)_t = c + \sum_i^h b_i x_{t-i} + e_t
 
-            for t, row in obs.iterrows():
-                for periode in ("In-sample", "OOS"):
-                    if periode == "In-sample":
-                        ar, directs = ar_is, directs_is
-                    else:
-                        if t < datetime.strptime(test, "%Y-%m"):
-                            continue
-                        # En t, seules les lignes s < t sont disponibles.
-                        train_ar = ar_data.loc[ar_data.index < t]
-                        ar = ols(train_ar, ar_vars, "lagged")
-
-                        # La ligne directe datée s utilise le cumul de s+1 à s+h.
-                        derniere_origine = t.to_period("M") - h
-                        train = obs.loc[obs.index.to_period("M") <= derniere_origine]
-                        directs = {
-                            nom: ols(train, x, "cumul")
-                            for nom, x in specs.items()
-                        }
-                    
-                    # AR(1) mensuel : partir de m_t, prévoir chaque MoM et les sommer.
-                    c, b = ar
-                    mom_prevu = row["start"]
-                    cumul_ar = 0.0
-
-                    for _ in range(h):
-                        mom_prevu = c + b * mom_prevu
-                        cumul_ar += mom_prevu
-
-                    ligne = {
-                        "Period": periode if periode == "In-sample" else f"OOS {test}",
-                        "Horizon": h,
-                        "Origin": t,
-                        "Cible": t + relativedelta(months=h),
-                        "Realised": row["realised"],
-                        "AR(1)": row["acquis"] + cumul_ar,
-                    }
-
-                    # Chaque régression directe prévoit déjà le cumul entier.
-                    for nom, x in specs.items():
-                        cumul_direct = row[x].to_numpy(dtype=float) @ directs[nom]
-                        ligne[nom] = row["acquis"] + cumul_direct
-
-                    lignes.append(ligne)
-
-        MODELES = ["AR(1)", "Direct cumul. AR", "ISMI", "Median Filter", "Regimes"]
-        previsions = pd.DataFrame(lignes)
-        erreurs = previsions[MODELES].sub(previsions["Realised"], axis=0)
-        groupes = [previsions["Period"], previsions["Horizon"]]
-        rmse = erreurs.pow(2).groupby(groupes).mean().pow(0.5)
-        tableau = rmse.add_prefix("RMSE ")
-        tableau.insert(0, "N", erreurs.groupby(groupes).size())
-        
-        for ref in MODELES[:2]:
-            gains = 100 * (1 - rmse.div(rmse[ref].replace(0, np.nan), axis=0))
-            tableau = tableau.join(gains.drop(columns=ref).add_suffix(f" : gain % vs {ref}"))
-                        
-        return tableau.reset_index(), previsions, signaux
-    
-    # Run the comparison
-    tableau, previsions, signaux = compareForecast(metrics[["Head. YoY", "Head. MoM", "ISMI", "TVP-ARMA IRF(1)"]], irf1, test="2019-01")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reference", type=Path, help="Reproduce Synthèse 2002 using Regimes_US.xlsx")
+    args = parser.parse_args()
+    if args.reference:
+        data = pd.read_excel(args.reference, sheet_name="Donnees mensuelles", index_col="Date")
+        data = data.rename(columns={"Headline YoY": "Head. YoY", "Headline MoM": "Head. MoM",
+                                    "Filtre": "TVP-ARMA IRF(1)"})
+        tableau, previsions, signaux = compareForecast(data, data["TVP-ARMA IRF(1)"])
+    else:
+        tableau, previsions, signaux = run_us()
+    print(tableau.round(4).to_string(index=False))
