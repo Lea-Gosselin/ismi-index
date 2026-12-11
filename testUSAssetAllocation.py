@@ -170,43 +170,48 @@ for country in ["US"]:
         beta, _, _, _ = np.linalg.lstsq(train[variables], train[cible], rcond=None)
         return beta
     
-    def compareForecast(d, irfRaw, test="2019-01"):
+    def compareForecast(d, test="2019-01"):
         
         """Tous les modèles reposent sur les prévisions d'inflation mensuelles. Cumulées. MoM et YoY en 100 dif. log. de prix."""
         """d = Data doit comprendre : Head. Mom, Head. Yoy, Ismi, IRF(1)"""
         
-        y, m, ismi, irf = (d[c] for c in d.columns)
+        y, m, ismi, irf, ismi_pos, ismi_neg = (d[c] for c in d.columns)
         
         # On vérifie la relation comptable entre MoM et YoY ; bloquant pour poursuivre sinon 
         if ((m.rolling(12).sum() - y).abs() > 1e-5).any():
             raise ValueError("Vérifier la cohérence MoM / YoY headline.")
         
-        mediane = irfRaw.shift(1).expanding(min_periods=24).median().reindex(d.index) # Threshold 
-        haut = (irf > mediane).astype(float).where(irf.notna() & mediane.notna())
+        haut = irf.ge(0.20).astype(float).where(irf.notna()) # IRF > 20% alors au moins 1/5 d'un choc (quel qu'il soit) persiste au mois suivant
         positif = (ismi > 0).astype(float).where(ismi.notna())
         signaux = pd.DataFrame(
-            dict(ISMI=ismi, IRF=irf, mediane=mediane,
-                 haut=haut, positif=positif, interaction=haut*positif)
+            dict(ISMI=ismi,
+                 IRF=irf,
+                 haut=haut,
+                 positif=positif,
+                 ismi_pos=ismi_pos,
+                 ismi_neg=ismi_neg,
+                 interaction=haut*positif)
             )
-        ar_data = pd.DataFrame(dict(const=1., m=m, lagged=m.shift(-1))).dropna()
+        ar_data = pd.DataFrame(dict(const=1., m=m, lagged=m.shift(-1))).loc["2004-01":].dropna()
         ar_vars = ["const", "m"]
         ar_is = ols(ar_data, ar_vars, "lagged") # x_{t+1} = c + b x_{t} + e_t
         lignes = []
 
-        for h in (1, 3, 6, 12):
-            base = pd.DataFrame({"const": 1.}, index=d.index)
-            
-            for i in range(h):
-                base[f"m_lag{i}"] = m.shift(i)
-                
-            if h < 12:  # Pour h=12, y est exactement la somme des 12 MoM donc pas besoin de l'inclure 2 fois
-                base["y"] = y
-                
-            b = list(base)
-            
-            specs = {"Direct cumul. AR": b, "ISMI": b + ["ISMI"],
-                    "Median Filter": b + ["IRF"],
-                    "Regimes": b + ["positif", "haut", "interaction"]}
+        for h in (1, 3, 6, 12):           
+            base = pd.DataFrame({
+                "mom": m,
+                "mom_lag1": m.shift(1),
+                "y": y,
+            }, index=d.index)
+
+            x_base = list(base.columns)
+
+            specs = {
+                "Direct cumul. AR": x_base,
+                "ISMI": x_base + ["ismi_pos"],
+                "Median Filter": x_base + ["haut"],
+                "Regimes": x_base + ["ISMI", "positif", "haut", "interaction"],
+            }
             
             # Cible future et inflation déjà acquise à la date d'origine
             acquis = m.rolling(12-h).sum() if h < 12 else 0.
@@ -216,6 +221,9 @@ for country in ["US"]:
                 realised=y.shift(-h),               # YoY réalisé forward-shifted pour le calcul des erreurs de prévision
                 start=m                             # MoM contemporain
             ).dropna()
+            
+            obs = obs.loc["2004-01":]
+            
             directs_is = {nom: ols(obs, x, "cumul") for nom, x in specs.items()} # C(h)_t = c + \sum_i^h b_i x_{t-i} + e_t
 
             for t, row in obs.iterrows():
@@ -239,12 +247,11 @@ for country in ["US"]:
                     
                     # AR(1) mensuel : partir de m_t, prévoir chaque MoM et les sommer.
                     c, b = ar
-                    mom_prevu = row["start"]
-                    cumul_ar = 0.0
-
-                    for _ in range(h):
-                        mom_prevu = c + b * mom_prevu
-                        cumul_ar += mom_prevu
+                    pi_t = row["start"]
+                    cumul_ar = sum(
+                        b**k * pi_t + c * sum(b**i for i in range(k))
+                        for k in range(1, h + 1)
+                    )
 
                     ligne = {
                         "Period": periode if periode == "In-sample" else f"OOS {test}",
@@ -277,4 +284,67 @@ for country in ["US"]:
         return tableau.reset_index(), previsions, signaux
     
     # Run the comparison
-    tableau, previsions, signaux = compareForecast(metrics[["Head. YoY", "Head. MoM", "ISMI", "TVP-ARMA IRF(1)"]], irf1, test="2019-01")
+    d = metrics[["Head. YoY", "Head. MoM", "ISMI", "TVP-ARMA IRF(1)"]].join(
+        ismiDf[["ISMI_Pos", "ISMI_Neg"]],
+        how="left",
+        validate="one_to_one",
+    ).sort_index()
+    
+    tableau, previsions, signaux = compareForecast(d, test="2019-01")
+    
+    # Représentation des prévisions In-Sample et OOS par horizon
+    for periode in ("In-sample", "OOS 2019-01"):
+        dfRes = previsions[previsions.Period == periode]
+        
+        for h in (1, 3, 6, 12):
+            dfResH = dfRes[dfRes.Horizon == h]
+            
+            fig, ax = plt.subplots(figsize=(16, 5))
+            line_infla, = ax.plot(
+                dfResH.Cible,
+                dfResH["Realised"]*100,
+                color="firebrick", lw=1.5, 
+                label=f"Year-on-year headline inflation"
+            )
+                    
+            line_ar, = ax.plot(
+                dfResH.Cible,
+                dfResH["AR(1)"]*100,
+                linestyle="dotted",
+                color="black", lw=2, label="AR(1)"
+            )
+            
+            line_cumul, = ax.plot(
+                dfResH.Cible,
+                dfResH["Direct cumul. AR"]*100,
+                color="darkblue", lw=1.5, label="Direct cumulative AR"
+            )
+
+            line_ismi, = ax.plot(
+                dfResH.Cible,
+                dfResH["ISMI"]*100,
+                color="orange", lw=1.5, label="Direct cumulative AR - ISMI"
+            )
+            
+            line_irf, = ax.plot(
+                dfResH.Cible,
+                dfResH["Median Filter"]*100,
+                color="darkgreen", lw=1.5, label="Direct cumulative AR - IRF"
+            )
+            
+            line_regime, = ax.plot(
+                dfResH.Cible,
+                dfResH["Regimes"]*100,
+                color="darkgrey", lw=1.5, label="Direct cumulative AR - Regimes"
+            )
+        
+            ax.set(
+                title=f"{periode.upper()}: Observed and {h}-step forecast YoY headline inflation",
+                ylabel="%",
+            )
+        
+            ax.legend(handles=[line_infla, line_ar, line_cumul, line_ismi, line_irf, line_regime], frameon=False)
+            ax.grid(alpha=0.2)
+        
+            plt.tight_layout()
+            plt.show()
