@@ -12,7 +12,71 @@ from statsmodels.stats.diagnostic import (
 )
 from statsmodels.stats.stattools import jarque_bera
 import warnings
-from scipy.stats import norm, gaussian_kde
+from scipy.stats import norm, gaussian_kde, chi2
+
+# MLE parameters standard errors
+from statsmodels.tools.numdiff import approx_hess
+from scipy.stats import norm
+import numpy as np
+import pandas as pd
+
+def mle_inference(vcov, params, names):
+
+    params = np.asarray(params, dtype=float)
+    vcov = np.asarray(vcov, dtype=float)
+
+    # Numerical symmetrization
+    vcov = (vcov + vcov.T) / 2
+
+    if np.any(np.linalg.eigvalsh(vcov) <= 0):
+        print(
+            "Covariance matrix is not positive definite."
+        )
+
+    # Standard errors
+    se = np.sqrt(np.diag(vcov))
+
+    # Wald statistics
+    z = params / se
+    pvalues = 2 * norm.sf(np.abs(z))
+
+    # Confidence intervals
+    ci_lower = params - 1.96 * se
+    ci_upper = params + 1.96 * se
+
+    # Summary table
+    inference = pd.DataFrame({
+        "Estimate": params,
+        "Std. Error": se,
+        "z-stat": z,
+        "p-value": pvalues,
+        "CI 2.5%": ci_lower,
+        "CI 97.5%": ci_upper
+    }, index=names)
+
+    return inference
+
+
+# LR test (time-variation H0)
+def lrTest(nll_arma, nll_tvp):
+
+    LR = 2 * (nll_arma - nll_tvp)
+
+    # Standard LR test
+    pval_standard = chi2.sf(LR, df=1)
+
+    # Boundary-corrected LR test (if regularity conditions hold)
+    pval_corrected = 0.5 * chi2.sf(LR, df=1) if LR > 0 else 1.0
+
+    print(f"LR statistic       : {LR:.4f}")
+    print(f"Standard p-value   : {pval_standard:.6e}")
+    print(f"Corrected p-value  : {pval_corrected:.6e}")
+
+# AIC, BIC
+def information_criterion(nll,k,T):
+    aic = 2*nll+2*k
+    bic = 2*nll+k*np.log(T)
+    return aic, bic
 
 
 # Simplified ADF test

@@ -1,6 +1,7 @@
 from fismi.io import load_input, save_persistence, load_config
 from fismi.models import estimate_persistence
-from fismi.maths import rmse, localProjections, rollingLocalProjections
+from fismi.models.kalAlgoArma import objective, objective_scaled
+from fismi.maths import rmse, localProjections, rollingLocalProjections, lrTest, information_criterion, mle_inference
 import matplotlib.pyplot as plt
 import matplotlib.pyplot as plt
 from matplotlib.ticker import AutoMinorLocator
@@ -16,6 +17,7 @@ from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
 from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.tsa.arima.model import ARIMA
 from dotenv import load_dotenv
+from statsmodels.tools.numdiff import approx_hess3
 from pathlib import Path
 
 # Path
@@ -30,27 +32,39 @@ for country in ["US"]:
     config = load_config(country)
     params = config["data"] 
     target = config["persistence"]["target"].upper()
-    startDate = config["persistence"]["startDate"]
+    startDate = config["persistence"]["startDate"].upper()
     p = config["persistence"]["p_lag"]
     q = config["persistence"]["q_lag"]
     inf_lag = config["persistence"]["inflation_lag"]
     model_name = config['persistence']['model']
+    cMu = config["persistence"]["estimate_mu"]
+    cRho = config["persistence"]["estimate_rho_bar"]
     
     print(f"\n--- {country} ---")
     headPrices, _, prices = load_input(country)
 
-    pi = np.log(prices.loc[prices.index >= startDate, target]).diff(inf_lag).dropna()
+    if target == "HEADLINE":
+        prices = headPrices
+    
+    pi = np.log(prices[target]).diff(inf_lag).dropna()
+    pi = pi.loc[pi.index >= startDate]
+    
     headlineY = np.log(headPrices.loc[headPrices.index >= startDate, "HEADLINE"]).diff(12).dropna()
     headlineM = np.log(headPrices.loc[headPrices.index >= startDate, "HEADLINE"]).diff(1).dropna()
 
     ## 1) Estimate an ARMA(p,q) on the full sample
-    model = ARIMA(
+    arma = ARIMA(
         pi,
         order=(p, 0, q),
         trend="c",
         enforce_stationarity=True,
         enforce_invertibility=True
-    ).fit()
+    )
+    
+    # Exclude the first likelihood contribution consistently with TVP-ARMA algorithm
+    arma.loglikelihood_burn = 1
+    model = arma.fit()
+    print(model.summary())
 
     # ACF and PACF
     fig, axes = plt.subplots(2, 2, figsize=(14, 8))
@@ -80,13 +94,20 @@ for country in ["US"]:
     )
 
     path = save_persistence(country, persistence)
+
+    estParams = persistence["parameters"]
     
     print(f"------- Estimation success -------")
     print(f"Message : {persistence['optimization']['success']}")
 
     print("----- Log-likelihood and IC -----")    
-    print(f"ARMA({p},{q}) full data, constant parameters : NLL = {model.llf}, AIC = {model.aic}, BIC = {model.bic}")
-    print(f"KF and MLE, varying persistence : {-persistence['optimization']['fun']}")
+
+    k = len(estParams)
+    T = len(persistence['results'])
+    tvp_nll = persistence['optimization']['fun']
+    aic, bic = information_criterion(tvp_nll, k, T)   
+    print(f"ARMA({p},{q}) full data, constant parameters : NLL = {-model.llf}, AIC = {model.aic}, BIC = {model.bic}")
+    print(f"KF and MLE, varying persistence : NLL = {tvp_nll}, AIC = {aic}, BIC = {bic}")
     
     print("----- Initial parameters -----")
     initParams = config['persistence']['initial_params']
@@ -96,15 +117,160 @@ for country in ["US"]:
         print(f"MA({i-1}) coefficient = {initParams[i]}")
     print(f"Std. inflation innovations = {initParams[-2]}")
     print(f"Std. state innovations = {initParams[-1]}")
-    
+
     print("----- Estimated parameters -----")
-    estParams = persistence["parameters"]
     print(f"Mu bar = {estParams[0]}")
     print(f"Rho bar = {estParams[1]}")
     for i in range(2,2+q):
         print(f"MA({i-1}) coefficient = {estParams[i]}")
     print(f"Std. inflation innovations = {estParams[-2]}")
+    print(f"Var. inflation innovations = {(estParams[-2])**2}")
     print(f"Std. state innovations = {estParams[-1]}")
+    print(f"Var. state innovations = {(estParams[-1])**2}")
+
+    rho = persistence["results"]["RhoSmoothed"]
+
+    print("")
+    rhoMean = rho.mean()
+    rhoVar = rho.var(ddof=1)
+    rhoStd = rho.std(ddof=1)
+
+    print(f"Mean persistence: {rhoMean:.4f}")
+    print(f"Std. deviation: {rhoStd:.4f}")
+
+
+    # Significativité des paramètres estimés par MLE (Hessienne)
+    scale = []
+    if cMu:
+        scale.append(0.001)
+        
+    if cRho:
+        scale.append(1)
+
+    if q > 0:
+        scale += [(1)] * q
+        
+    scale += [
+        (0.001),              # Sigma Epsilon
+        (0.1)                 # Sigma U
+    ]
+    S = np.diag(scale)
+    names = ["Mu", "Rho", *[f"MA({i+1})" for i in range(q)], "Sig. E", "Sig. U"]
+    
+    # # Commentée car trop approximative et sur-estime largement
+    # print("")
+    # print("METHOD 1 — L-BFGS-B INVERSE HESSIAN")
+    # print("")
+    
+    # vcov_lbfgs = persistence["optimization"]["hess_inv"]
+
+    # inference = mle_inference(
+    #     vcov=vcov_lbfgs,
+    #     params=estParams,
+    #     names=names
+    # )
+
+    # print(inference.round(6))
+    
+    # # Valeurs propres et condition number
+    # S_inv = np.diag(1 / np.asarray(scale))
+
+    # vcov_lbfgs_scaled = S_inv @ vcov_lbfgs @ S_inv.T
+
+    # print("L-BFGS-B eigenvalues:")
+    # print(np.linalg.eigvalsh(vcov_lbfgs_scaled))
+
+    # print("L-BFGS-B condition number:")
+    # print(np.linalg.cond(vcov_lbfgs_scaled))
+    
+    
+    # Numerical Hessian
+    print("")
+    print("METHOD — NUMERICAL HESSIAN")
+    print("")
+
+    # Scale or not, does not change the NLL
+    print(f"NLL : {objective(estParams, pi, cRho, cMu)}")
+    print(f"NLL scaled : {objective_scaled(estParams / scale, pi, scale, cRho, cMu)}")
+    print("")
+    
+    H_scaled = approx_hess3(
+        estParams / scale,
+        lambda x: objective_scaled(
+            x, pi, scale, cRho, cMu
+        ),
+        epsilon=1e-4
+    )
+
+    H_scaled = (H_scaled + H_scaled.T) / 2
+
+    if np.any(np.linalg.eigvalsh(H_scaled) <= 0):
+        raise ValueError("Hessian is not positive definite.")
+
+    vcov_scaled = np.linalg.inv(H_scaled)
+    
+    # Covariance matrix in scaled coordinates
+    vcov_scaled = np.linalg.inv(H_scaled)
+    vcov = S @ vcov_scaled @ S.T
+    
+    inferenceBis = mle_inference(
+        vcov=vcov,
+        params=estParams,
+        names=[
+            "Mu",
+            "Rho",
+            *[f"MA({i+1})" for i in range(q)],
+            "Sig. E",
+            "Sig. U"
+        ]
+    )
+
+    print(inferenceBis.round(6))
+    print("Numerical Hessian eigenvalues:")
+    print(np.linalg.eigvalsh(H_scaled))
+
+    print("Numerical Hessian condition number:")
+    print(np.linalg.cond(H_scaled))
+    
+    # Robustesse de fiabilité numérique de la Hessienne analytique
+    print("")
+    print("ROBUSTNESS — NUMERICAL HESSIAN")
+    print("")
+    
+    results = {}
+
+    for eps in [1e-2, 1e-3, 1e-4, 1e-5, 1e-6]:
+
+        H = approx_hess3(
+            estParams / scale,
+            lambda x: objective_scaled(
+                x, pi, scale, cRho, cMu
+            ),
+            epsilon=eps
+        )
+
+        H = (H + H.T) / 2
+
+        eigenvalues = np.linalg.eigvalsh(H)
+
+        if np.any(eigenvalues <= 0):
+            print(f"Invalid Hessian: epsilon={eps}")
+            continue
+
+        V = S @ np.linalg.inv(H) @ S.T
+
+        results[eps] = np.sqrt(np.diag(V))
+
+    robustness = pd.DataFrame(results, index=names)
+
+    print(robustness.round(8))
+
+
+    # LR test
+    print("")
+    print("NLL Ratio Test")
+    print("")
+    lrTest(-model.llf, tvp_nll)
 
     print("Saved:", path)
 
@@ -127,6 +293,12 @@ for country in ["US"]:
     # RMSE MoM
     forecastInflation = df['ForecastInflation'].values*100
     rmseMoM = rmse(mom.values/100, forecastInflation/100)
+    
+    std = mom.std()
+    nrmse = (rmseMoM*100) / std
+
+    print(f"RMSE:  {rmseMoM:.6f}")
+    print(f"NRMSE: {nrmse:.4f}")
 
 
     # ============================================================
@@ -145,9 +317,6 @@ for country in ["US"]:
         np.maximum(varRho, 0)
     )
 
-    rhoLower = rhoSmoothed - z90 * stdRho
-    rhoUpper = rhoSmoothed + z90 * stdRho
-
     # ============================================================
     # 3. DIAGNOSIS
     # ============================================================
@@ -155,8 +324,7 @@ for country in ["US"]:
     Err = df["Residuals"]
     stdY = np.sqrt(df["forecastVarY"])
     innovationErr = Err / stdY  # Standardized one-step-ahead innovations
-
-
+    arimaErr = model.standardized_forecasts_error[0][1:]
     # ============================================================
     # RESEARCH FIGURE STYLE
     # ============================================================
@@ -167,9 +335,12 @@ for country in ["US"]:
     TEAL = "#27A59A"
     INK = "#263445"
     MUTED = "#9AA8B5"
-    GRID = "#DFE5EA"
-    BAND = "#DCE8F3"
-
+    BLACK = "#111111"
+    DARK = "#4D4D4D"
+    MID = "#7A7A7A"
+    LIGHT = "#BDBDBD"
+    BAND = "#D9D9D9"
+    GRID = "#E6E6E6"
 
     def save_research_figure(fig, name):
         fig.savefig(
@@ -260,110 +431,99 @@ for country in ["US"]:
 
     plt.show()
 
-
     # ============================================================
     # 3. TIME-VARYING INFLATION PERSISTENCE
     # ============================================================
 
-    fig, axes = plt.subplots(
-        2, 1, figsize=(16, 8),
-        sharex=True,
-        constrained_layout=True
+    fig, ax = plt.subplots(figsize=(16, 5))
+
+    # Confidence interval
+    rhoLower = rhoFiltered - z90 * stdRho
+    rhoUpper = rhoFiltered + z90 * stdRho
+
+    # Smoothed coefficient
+    ax.plot(
+        dates,
+        rhoSmoothed,
+        color="black",
+        lw=1.2,
+        label=r"Smoothed $\rho_{t|T}$",
+        zorder=4
     )
 
-    # Empirical mean persistence
-    rho_mean = np.nanmean(rhoSmoothed)
+    # Filtered coefficient
+    ax.plot(
+        dates,
+        rhoFiltered,
+        color="#808080",
+        lw=1.2,
+        label=r"Filtered $\rho_{t|t}$",
+        zorder=3
+    )
 
-    # Panel 1: Filtered and smoothed persistence
-    axes[0].fill_between(
-        dates, rhoLower, rhoUpper,
-        color=BAND, alpha=0.75,
+    # Confidence interval
+    ax.fill_between(
+        dates,
+        rhoLower,
+        rhoUpper,
+        color="#D9D9D9",
+        alpha=0.5,
         linewidth=0,
-        label="90% smoothed interval"
+        label="90% smoothed confidence interval",
+        zorder=1
     )
 
-    axes[0].plot(
-        dates, rhoFiltered,
-        color=ORANGE, lw=1.3,
-        alpha=0.8,
-        label=r"Filtered $\rho_{t|t}$"
-    )
-
-    axes[0].plot(
-        dates, rhoSmoothed,
-        color=BLUE, lw=2,
-        label=r"Smoothed $\rho_{t|T}$"
-    )
-
-    axes[0].axhline(
-        rho_mean,
-        color=TEAL, lw=1.5,
-        linestyle="--",
-        label=rf"Sample mean $\bar{{\rho}}$ = {rho_mean:.3f}"
-    )
-
-    axes[0].axhline(
-        1, color="darkred", lw=1.2,
+    # Empirical mean
+    ax.axhline(
+        rhoSmoothed.mean(),
+        color="#4D4D4D",
+        lw=1.0,
         linestyle=":",
-        label="Unit persistence"
+        label=rf"Sample mean $\bar{{\rho}}$ = {rhoSmoothed.mean():.3f}",
+        zorder=2
     )
 
-    axes[0].set_title(f"{country} inflation: time-varying persistence")
-    axes[0].set_ylabel(r"Persistence ($\rho_t$)")
-    axes[0].legend(loc="upper left", ncol=3)
-    axes[0].grid(alpha=0.25)
-
-    # Panel 2: Smoothed persistence uncertainty
-    axes[1].plot(
-        dates, rhoSmoothed,
-        color=BLUE, lw=2,
-        label=r"Smoothed $\rho_{t|T}$"
+    # Unit persistence
+    ax.axhline(
+        1,
+        color="black",
+        lw=0.8,
+        linestyle="-",
+        label="Unit persistence",
+        zorder=2
     )
 
-    axes[1].fill_between(
-        dates, rhoLower, rhoUpper,
-        color=BAND, alpha=0.75,
-        linewidth=0,
-        label="90% confidence interval"
+    # Formatting
+    ax.set_title(
+        "Time-varying autoregressive coefficient",
+        fontsize=12
     )
 
-    axes[1].axhline(
-        rho_mean,
-        color=TEAL, lw=1.5,
-        linestyle="--",
-        label=rf"Sample mean $\bar{{\rho}}$ = {rho_mean:.3f}"
+    ax.set_ylabel(r"AR coefficient ($\rho_t$)")
+
+    ax.set_xlim(dates[0], dates[-1])
+
+    ax.xaxis.set_major_locator(mdates.YearLocator(4))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+
+    # Grid
+    ax.set_axisbelow(True)
+    ax.grid(axis="x", color="#D0D0D0", linewidth=0.7)
+    ax.grid(axis="y", color="#E6E6E6", linewidth=0.5)
+
+    # Borders
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    # Legend
+    ax.legend(
+        loc="upper left",
+        frameon=False,
+        fontsize=10
     )
 
-    axes[1].set_title("Smoothed persistence and estimation uncertainty")
-    axes[1].set_ylabel(r"Persistence ($\rho_t$)")
-    axes[1].legend(loc="upper left")
-    axes[1].grid(alpha=0.25)
-
-    for ax in axes:
-        ax.grid(alpha=0.35)
-
-        # Larger fonts
-        ax.tick_params(axis="both", labelsize=14)
-        ax.title.set_fontsize(18)
-        ax.xaxis.label.set_fontsize(15)
-        ax.yaxis.label.set_fontsize(15)
-        ax.legend(loc="upper left", fontsize=13)
-
-        # Dates every 2 years
-        ax.xaxis.set_major_locator(mdates.YearLocator(2))
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
-
-        # Display dates on both panels
-        ax.tick_params(axis="x", labelbottom=True)
-
-        plt.setp(
-            ax.get_xticklabels(),
-            rotation=45,
-            ha="right"
-        )
-
+    plt.tight_layout()
     plt.show()
-
 
     # ============================================================
     # 4. KALMAN GAIN AND FORECAST ERRORS
@@ -378,7 +538,7 @@ for country in ["US"]:
     # Panel 1: Kalman gain for persistence
     axes[0].plot(
         dates, Kt,
-        color=BLUE, lw=1.3,
+        color=BLUE, 
         label=r"Kalman gain for persistence $K_t^\rho$"
     )
 
@@ -394,7 +554,7 @@ for country in ["US"]:
     # Panel 2: Standardized innovations
     axes[1].plot(
         dates, innovationErr,
-        color=ORANGE, lw=1.1,
+        color=ORANGE, 
         label=r"Standardized innovation $z_t$"
     )
 
@@ -419,10 +579,10 @@ for country in ["US"]:
 
         # Larger fonts
         ax.tick_params(axis="both", labelsize=14)
-        ax.title.set_fontsize(18)
-        ax.xaxis.label.set_fontsize(15)
-        ax.yaxis.label.set_fontsize(15)
-        ax.legend(loc="upper left", fontsize=13)
+        # ax.title.set_fontsize(18)
+        # ax.xaxis.label.set_fontsize(15)
+        # ax.yaxis.label.set_fontsize(15)
+        ax.legend(loc="upper left")
 
         # Dates every 2 years
         ax.xaxis.set_major_locator(mdates.YearLocator(2))
@@ -439,7 +599,23 @@ for country in ["US"]:
 
     plt.show()
 
-
+    # Fixed ARMA
+    print("")
+    print("ARIMA standardised forecast errors")
+    print("")
+    results = residual_diagnostics(
+        z=arimaErr,
+        p=p,
+        q=q
+    )
+    
+    dfDiagnostics = pd.DataFrame.from_dict(
+        results,
+        orient="index",
+        columns=[f"ARMA({p},{q})"]
+    )
+    print(dfDiagnostics.round(4))
+    
     # Diagnostiques sur les résidus ...
     results = residual_diagnostics(
         z=innovationErr,
@@ -456,7 +632,7 @@ for country in ["US"]:
     dfDiagnostics = pd.DataFrame.from_dict(
         results,
         orient="index",
-        columns=["TVP-AR(1)"]
+        columns=[f"TVP-ARMA({p},{q})"]
     )
     print(dfDiagnostics.round(4))
     
@@ -488,7 +664,7 @@ for country in ["US"]:
 
     ax.plot(
         IRF.index, IRF,
-        color="darkblue", lw=2,
+        color="darkblue", 
         label="Impulse response"
     )
 
@@ -502,7 +678,7 @@ for country in ["US"]:
     )
 
     ax.legend(frameon=False)
-    ax.grid(alpha=0.2)
+    ax.grid(alpha=0.5)
 
     plt.tight_layout()
     plt.show()
@@ -514,26 +690,21 @@ for country in ["US"]:
     
     correl = pi.rolling(60).corr(pi.shift(1))
     
+    # Figure...
     fig, ax = plt.subplots(figsize=(16, 5))
 
     ax.plot(
         LP["IRF1"],
-        color="steelblue", lw=2,
+        color=MID,
+        lw=1.2,
+        linestyle="--",
         label="Rolling local projections — IRF(1)"
     )
-    
-    # # IC 90% on LP
-    # ax.fill_between(
-    #     LP.index,
-    #     LP["Lower1"],
-    #     LP["Upper1"],
-    #     color="steelblue", alpha=0.15,
-    #     label="90% confidence interval"
-    # )
 
     ax.plot(
         rhoFiltered + estParams[2],
-        color="darkblue", lw=1.5,
+        lw=1.2,
+        color="black",
         label="TVP-ARMA — IRF(1)"
     )
 
@@ -546,25 +717,42 @@ for country in ["US"]:
         rhoFiltered.index,
         rhoLower,
         rhoUpper,
-        color="steelblue", alpha=0.15,
+        color=MID, alpha=0.15,
         label="90% confidence interval"
     )
     
     ax.plot(
         correl,
-        color="dimgray", lw=1.5, linestyle="--",
+        lw=1.2,
+        color=DARK, linestyle=":",
         label="60-month rolling autocorrelation"
     )
 
     ax.axhline(0, color="black", lw=0.8)
 
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    ax.grid(axis="y", color=GRID, linewidth=0.6)
+    ax.grid(False, axis="x")
+    ax.set_axisbelow(True)
+
+    ax.legend(
+        frameon=False,
+        loc="upper left",
+        fontsize=10
+    )
+
+    ax.set_title("")
+    ax.set_xlim(dates[0], dates[-1])
+
     ax.set(
-        title="Inflation persistence — Alternative measures",
+        title="Inflation persistence and alternative measures",
         ylabel="Short-term propagation"
     )
 
     ax.legend(frameon=False)
-    ax.grid(alpha=0.2)
+    ax.grid(alpha=0.5)
 
     plt.tight_layout()
     plt.show()

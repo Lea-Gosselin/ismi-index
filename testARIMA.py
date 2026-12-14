@@ -38,50 +38,46 @@ cRho = True
 
 print(f"\n--- {country} ---")
 config = load_config(country)
-target = "HEADLINE" # config["persistence"]["target"].upper()
-startDate = "2002-01-01" # config["persistence"]["startDate"]
+startDate = config["persistence"]["startDate"].upper()
 prices, _, corePrices = load_input(country)
-        
-# Resize on startDate
-prices = prices[prices.index >= startDate]
 
-# Glissement annuel
-inflationGa = np.log(
-    prices[target].dropna()
-).diff(
-    12
-).dropna()
+logHeadline = np.log(prices["HEADLINE"].dropna())
+logCore = np.log(corePrices["CORE"].dropna())
 
-# Variation mensuelle
-inflation = np.log(
-    prices[target].dropna()
-).diff(
-    1
-).dropna().reindex(inflationGa.index)
-
-# # Inflation centrée (comme le model)
-# inflationGa = inflationGa - inflationGa.mean()
-# inflation = inflation - inflation.mean()
-
-# Dates
-dates = inflationGa.index
-
-########################################################
-# Table 1 : Statistiques descriptives
 inflation_dict = {
-    "MoM": inflation,
-    "YoY": inflationGa
+    "MoM Headline": logHeadline.diff(1),
+    "YoY Headline": logHeadline.diff(12),
+    "MoM Core": logCore.diff(1),
+    "YoY Core": logCore.diff(12)
 }
 
+# Common sample across all inflation measures
+inflation_df = pd.concat(inflation_dict, axis=1)
+
+inflation_df.index = (
+    pd.to_datetime(inflation_df.index)
+    .to_period("M")
+    .to_timestamp()
+)
+
+inflation_df = (
+    inflation_df.sort_index()
+    .loc[startDate:]
+    .dropna()
+)
+
 periods = {
-    "Full sample": ("1997-01-01", "2026-12-31"),
-    "2020–2026": ("2020-01-01", "2026-12-31")
+    "Full sample": (
+        inflation_df.index.min(),
+        inflation_df.index.max()
+    ),
+    "2020--2026": (
+        "2020-01-01",
+        "2026-12-31"
+    )
 }
 
 lags = [1, 3, 6, 12, 24, 36]
-
-# Set to 100 if inflation is stored in decimal units
-# Set to 1 if already expressed in percentage points
 scale = 100
 
 # ============================================================
@@ -90,43 +86,56 @@ scale = 100
 
 def descriptive_stats(series, lags=lags):
 
-    x = series.dropna().astype(float).sort_index() * scale
+    x = series.dropna().astype(float) * scale
     n = len(x)
-    
+
+    max_acf = min(max(lags), n - 1)
+    max_pacf = min(max(lags), n // 2 - 1)
+
     acf_values = acf(
-        x, nlags=max(lags),
-        adjusted=False, fft=True
+        x,
+        nlags=max_acf,
+        adjusted=False,
+        fft=True
     )
 
     pacf_values = pacf(
-        x, nlags=max(lags),
+        x,
+        nlags=max_pacf,
         method="ywm"
     )
 
-    jb = jarque_bera(x)
+    A = "Panel A. Distributional moments"
+    B = "Panel B. Autocorrelation"
+    C = "Panel C. Partial autocorrelation"
 
     result = {
-        "Observations": n,
-        "Mean (%)": x.mean(),
-        "Median (%)": x.median(),
-        "Minimum (%)": x.min(),
-        "Maximum (%)": x.max(),
-        "Variance (pp²)": x.var(ddof=1),
-        "Std. deviation (pp)": x.std(ddof=1),
-        "Skewness": skew(x, bias=False),
-        "Excess kurtosis": kurtosis(x, fisher=True, bias=False)
+        (A, "Observations"): n,
+        (A, "Mean"): x.mean(),
+        (A, "Median"): x.median(),
+        (A, "Std. deviation"): x.std(ddof=1),
+        (A, "Variance"): x.var(ddof=1),
+        (A, "Minimum"): x.min(),
+        (A, "Maximum"): x.max(),
+        (A, "Skewness"): skew(x, bias=False),
+        (A, "Excess kurtosis"): kurtosis(
+            x, fisher=True, bias=False
+        )
     }
 
     for lag in lags:
-        result[f"ACF({lag})"] = acf_values[lag]
+        result[(B, f"ACF({lag})")] = (
+            acf_values[lag]
+            if lag <= max_acf else np.nan
+        )
 
     for lag in lags:
-        result[f"PACF({lag})"] = pacf_values[lag]
-
-    # result["Jarque-Bera p-value"] = jb.pvalue
+        result[(C, f"PACF({lag})")] = (
+            pacf_values[lag]
+            if lag <= max_pacf else np.nan
+        )
 
     return pd.Series(result)
-
 
 # ============================================================
 # 3. BUILD COMPARISON TABLE
@@ -135,42 +144,151 @@ results = {}
 
 for period, (start, end) in periods.items():
 
-    for frequency, series in inflation_dict.items():
+    sample = inflation_df.loc[start:end]
 
-        series = series.copy()
-        series.index = pd.to_datetime(series.index)
-        series.index = series.index.to_period("M").to_timestamp()
-        series = series.sort_index()
+    for target in ["Headline", "Core"]:
+        for frequency in ["MoM", "YoY"]:
 
-        sample = series.loc[start:end]
+            column = f"{frequency} {target}"
 
-        results[(period, frequency)] = descriptive_stats(
-            sample, lags=lags
-        )
+            results[(period, target, frequency)] = (
+                descriptive_stats(sample[column], lags)
+            )
 
 stats_table = pd.DataFrame(results)
 
 stats_table.columns = pd.MultiIndex.from_tuples(
     stats_table.columns,
-    names=["Sample", "Frequency"]
+    names=["Sample", "Measure", "Frequency"]
 )
 
-print(stats_table.round(4).to_string())
+stats_table.index = pd.MultiIndex.from_tuples(
+    stats_table.index,
+    names=["Panel", "Statistic"]
+)
+
+print(stats_table.round(3).to_string())
 
 # Export to LaTeX
-latex_table = stats_table.to_latex(
-    float_format="%.4f",
-    multicolumn=True,
-    multicolumn_format="c",
-    escape=True,
-    caption="Descriptive statistics of US PCE inflation",
-    label="tab:inflation_descriptive",
-    column_format="lcccc"
-)
+def export_latex_table(
+    table,
+    filename="inflation_descriptive.tex"
+):
 
-with open("inflation_descriptive.tex", "w", encoding="utf-8") as f:
-    f.write(latex_table)
+    ncols = len(table.columns)
 
+    lines = [
+        r"\begin{table}[!htbp]",
+        r"\centering",
+        r"\caption{Descriptive statistics of US PCE inflation}",
+        r"\label{tab:inflation_descriptive}",
+        r"\small",
+        r"\setlength{\tabcolsep}{5pt}",
+        r"\renewcommand{\arraystretch}{1.15}",
+        r"\begin{threeparttable}",
+        r"\begin{tabular}{l" + "r" * ncols + "}",
+        r"\toprule",
+
+        # First header
+        r" & \multicolumn{4}{c}{Full sample}"
+        r" & \multicolumn{4}{c}{2020--2026} \\",
+
+        r"\cmidrule(lr){2-5}"
+        r"\cmidrule(lr){6-9}",
+
+        # Second header
+        r" & \multicolumn{2}{c}{Headline}"
+        r" & \multicolumn{2}{c}{Core}"
+        r" & \multicolumn{2}{c}{Headline}"
+        r" & \multicolumn{2}{c}{Core} \\",
+
+        r"\cmidrule(lr){2-3}"
+        r"\cmidrule(lr){4-5}"
+        r"\cmidrule(lr){6-7}"
+        r"\cmidrule(lr){8-9}",
+
+        # Third header
+        r" & MoM & YoY & MoM & YoY"
+        r" & MoM & YoY & MoM & YoY \\",
+
+        r"\midrule"
+    ]
+
+    current_panel = None
+
+    for (panel, statistic), row in table.iterrows():
+
+        # Panel headings
+        if panel != current_panel:
+
+            if current_panel is not None:
+                lines.append(r"\addlinespace[0.8em]")
+
+            lines.append(
+                rf"\multicolumn{{{ncols + 1}}}{{l}}"
+                rf"{{\textit{{{panel}}}}} \\"
+            )
+
+            lines.append(r"\addlinespace[0.3em]")
+
+            current_panel = panel
+
+        # Numerical formatting
+        formatted = []
+
+        for value in row:
+
+            if pd.isna(value):
+                formatted.append("--")
+
+            elif statistic == "Observations":
+                formatted.append(f"{value:.0f}")
+
+            elif statistic.startswith(("ACF", "PACF")):
+                formatted.append(f"{value:.3f}")
+
+            else:
+                formatted.append(f"{value:.2f}")
+
+        lines.append(
+            statistic + " & "
+            + " & ".join(formatted)
+            + r" \\"
+        )
+
+    start = inflation_df.index.min().strftime("%B %Y")
+    end = inflation_df.index.max().strftime("%B %Y")
+
+    lines.extend([
+        r"\bottomrule",
+        r"\end{tabular}",
+        r"\begin{tablenotes}[flushleft]",
+        r"\footnotesize",
+
+        r"\item \textit{Notes:} "
+        rf"The full sample covers {start}--{end}. "
+        r"Inflation is computed as the monthly (MoM) "
+        r"or annual (YoY) log difference of the PCE "
+        r"price index, multiplied by 100. "
+        r"Variance is expressed in squared percentage "
+        r"points. Kurtosis refers to excess kurtosis. "
+        r"Partial autocorrelations are estimated using "
+        r"the Yule--Walker method.",
+
+        r"\end{tablenotes}",
+        r"\end{threeparttable}",
+        r"\end{table}"
+    ])
+
+    latex = "\n".join(lines)
+
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(latex)
+
+    return latex
+
+
+latex_table = export_latex_table(stats_table)
 
 ########################################################
 # Chart 1
@@ -323,38 +441,33 @@ plt.show()
 
 
 # Stratégie séquentielle simplifiée ADF
-Data = {
-    'MoM': inflation,
-    'YoY': inflationGa,
-    'deltaYoY': inflationGa.diff().dropna()
-}
-
-for inf in Data.keys():
+for inf in inflation_df.columns:
     print(f"Run ADF on {inf} series...")
-    dfADF = adfSummary(Data[inf])
+    dfADF = adfSummary(inflation_df[inf].dropna())
     print(dfADF.round(4).to_string(index=False))
+    print("")
 
 
 ########################################################
 # Quel processus ARMA suit l'inflation mensuelle ?
 fig, axes = plt.subplots(2, 2, figsize=(14, 8))
 
-# Mom inflation
-plot_acf(Data["MoM"], lags=36, ax=axes[0,0])
-axes[0,0].set_title("Monthly inflation (ACF)")
+# Mom Core
+plot_acf(inflation_df["MoM Core"], lags=36, ax=axes[0,0])
+axes[0,0].set_title("Monthly Core (ACF)")
 
-plot_pacf(Data["MoM"], lags=36, ax=axes[0,1], method="ywm")
-axes[0,1].set_title("Monthly inflation (PACF)")
+plot_pacf(inflation_df["MoM Core"], lags=36, ax=axes[0,1], method="ywm")
+axes[0,1].set_title("Monthly Core (PACF)")
 
 axes[0,0].grid(alpha=0.3)
 axes[0,1].grid(alpha=0.3)
 
-# YoY inflation
-plot_acf(Data["deltaYoY"], lags=36, ax=axes[1,0])
-axes[1,0].set_title("Delta year-on-year inflation (ACF)")
+# Mom Headline 
+plot_acf(inflation_df["MoM Headline"], lags=36, ax=axes[1,0])
+axes[1,0].set_title("Monthly Headline (ACF)")
 
-plot_pacf(Data["deltaYoY"], lags=36, ax=axes[1,1], method="ywm")
-axes[1,1].set_title("Delta year-on-year inflation (PACF)")
+plot_pacf(inflation_df["MoM Headline"], lags=36, ax=axes[1,1], method="ywm")
+axes[1,1].set_title("Monthly Headline (PACF)")
 
 axes[1,0].grid(alpha=0.3)
 axes[1,1].grid(alpha=0.3)
@@ -375,10 +488,10 @@ allSeriesArima = {}
 bestModels = {}
 IC = "BIC"
 
-for inf in ["MoM", "YoY", "deltaYoY"]:
+for inf in ["MoM Headline", "MoM Core"]:
 
     results = []
-    series = Data[inf].dropna()
+    series = inflation_df[inf].dropna()
 
     for p, q in product(range(p_max + 1), range(q_max + 1)):
 
@@ -389,7 +502,7 @@ for inf in ["MoM", "YoY", "deltaYoY"]:
                 model = ARIMA(
                     series,
                     order=(p, 0, q),
-                    trend="n",
+                    trend="c",
                     enforce_stationarity=True,
                     enforce_invertibility=True
                 ).fit()
@@ -418,62 +531,38 @@ for inf in ["MoM", "YoY", "deltaYoY"]:
 
 
 # Best specifications
-bestMom = allSeriesArima["MoM"].iloc[0,:]
-bestYoy = allSeriesArima["YoY"].iloc[0,:]
-bestDeltaYoy = allSeriesArima["deltaYoY"].iloc[0,:]
+bestCore = allSeriesArima["MoM Core"].iloc[0,:]
+bestHead = allSeriesArima["MoM Headline"].iloc[0,:]
 
-print(f"Best ARMA for monthly inflation according to {IC}:")
-print(bestMom)
+print(f"Best ARMA for monthly core inflation according to {IC}:")
+print(bestCore)
 
-print(f"\nBest ARMA for year-on-year inflation according to {IC}:")
-print(bestYoy)
-
-print(f"\nBest ARMA for delta year-on-year inflation according to {IC}:")
-print(bestDeltaYoy)
-
-# ARMA(1,12) specification (pas de racine unitaire ici, cf. ADF)
-model = ARIMA(
-    Data['YoY'],
-    order=(1, 0, 12),
-    trend="c",
-    enforce_stationarity=True,
-    enforce_invertibility=True
-).fit()
-
-allSeriesArima["YoY"].loc[len(allSeriesArima["YoY"])] = {
-    "p": p,
-    "q": q,
-    "AIC": model.aic,
-    "BIC": model.bic,
-    "NLL": -model.llf
-}
-
-bestModels['YoY', 1, 12] = model
+print(f"\nBest ARMA for monthly headline inflation according to {IC}:")
+print(bestHead)
 
 # Residual diagnostics: meilleur modèle MoM et YoY (1,12)
+bestCore.p, bestCore.q = 1, 1
+
 arimaModels = {
-    'MoM':bestModels[('MoM', bestMom.p, bestMom.q)],
-    'YoY':bestModels[('YoY', bestYoy.p, bestYoy.q)],
-    'deltaYoY':bestModels[('deltaYoY',bestDeltaYoy.p,bestDeltaYoy.q)]
+    'MoM Core':bestModels[("MoM Core", bestCore.p, bestCore.q)],
+    'MoM Headline':bestModels[("MoM Headline", bestHead.p, bestHead.q)],
 }
 
 pOpt = {
-    'MoM': bestMom.p,
-    'YoY': bestYoy.p,
-    'deltaYoY':bestDeltaYoy.p
+    'MoM Core': bestCore.p,
+    'MoM Headline': bestHead.p,
 }
 
 qOpt = {
-    'MoM': bestMom.q,
-    'YoY': bestYoy.q,
-    'deltaYoY':bestDeltaYoy.q
+    'MoM Core': bestCore.q,
+    'MoM Headline': bestHead.q,
 }
 
 window = 120
 
 for inf in arimaModels.keys():
     # Standard deviation
-    std = np.std(Data[inf])
+    std = np.std(inflation_df[inf])
     
     # Selection
     mod = arimaModels[inf]
@@ -550,7 +639,7 @@ for inf in arimaModels.keys():
 ## Largest Autoregressive Root
 # A partir de l'ARMA identifié, LAR comme estimation de la persistance du processus, sur une fenêtre de 10 ans
 results = rolling_largest_ar_root(
-    Data['MoM'] * 100,
+    inflation_df['MoM'] * 100,
     window=window,
     p=pOpt['MoM'],
     q=qOpt['MoM'],

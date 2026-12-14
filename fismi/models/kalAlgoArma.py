@@ -314,12 +314,20 @@ def kalman_smoother(results, parameters, cMu=True, cRho=True):
     }
 
 def objective(X0, pi, cRho=True, cMu=True):
-    # Original negative log-likelihood
+
     nll = kalman_filter_inflation(
-        X0, pi, cRho, cMu, return_loglik=True
+        X0, pi, cRho, cMu,
+        return_loglik=True
     )
 
     return nll if np.isfinite(nll) else 1e12
+
+def objective_scaled(x, pi, scale, cRho=True, cMu=True):
+
+    # Recover original parameter units
+    params = x * scale
+
+    return objective(params, pi, cRho, cMu)
 
 def persistence_constraint(
     X0, pi, cRho=True, cMu=True, rho_max=0.999
@@ -344,7 +352,7 @@ def persistence_constraint(
     ])
 
 
-# Optimise -LogLikelihood
+# Optimise -LogLikelihood (scaled parameters for numerical stability)
 def optNegLogLike(
     X0,
     pi,
@@ -352,44 +360,99 @@ def optNegLogLike(
     cRho=True,
     rho_max=0.99
 ):
-
+    
     q = len(X0) - int(cMu) - int(cRho) - 2
 
     bounds = []
-
+    scale = []
+    
     if cMu:
         bounds.append((None, None))
-
+        scale.append(0.001)
+        
     if cRho:
         bounds.append((-rho_max, rho_max))
+        scale.append(1)
+
 
     bounds += [(-0.99, 0.99)] * q
+    scale += [(1)] * q
 
     bounds += [
-        (1e-3, None),
-        (1e-2, None)
+        (0, None),
+        (0, None)
+    ]
+    scale += [
+        (0.001),              # Sigma Epsilon
+        (0.1)                 # Sigma U
     ]
 
-    constraints = [
-        {
-            "type": "ineq",
-            "fun": persistence_constraint,
-            "args": (pi, cRho, cMu, rho_max)
-        }
+    # Scaled starting values
+    x0_scaled = X0 / scale
+
+    # Scaled bounds
+    bounds_scaled = [
+        (
+            None if lb is None else lb / s,
+            None if ub is None else ub / s
+        )
+        for (lb, ub), s in zip(bounds, scale)
     ]
     
-    res = minimize(
-        objective,
-        X0,
-        args=(pi, cRho, cMu),
-        # method="SLSQP",
+    # constraints = [
+    #     {
+    #         "type": "ineq",
+    #         "fun": persistence_constraint,
+    #         "args": (pi, cRho, cMu, rho_max)
+    #     }
+    # ]
+    
+    # Optimisation in scaled coordinates
+    res_scaled = minimize(
+        objective_scaled,
+        x0=x0_scaled,
+        args=(pi, scale, cRho, cMu),
+        bounds=bounds_scaled,
         method="L-BFGS-B",
-        bounds=bounds,
-        # constraints=constraints,
+        jac="3-point",
         options={
-            "ftol": 1e-9,
-            "maxiter": 10000
+            "ftol": 1e-15,
+            "gtol": 1e-6,
+            "maxiter": 10000,
+            "maxfun": 100000,
+            "maxls": 50,
+            "maxcor": 20
         }
     )
+    
+    # res = minimize(
+    #     objective,
+    #     X0,
+    #     args=(pi, cRho, cMu),
+    #     # method="SLSQP",
+    #     method="L-BFGS-B",
+    #     bounds=bounds,
+    #     # constraints=constraints,
+    #     options={
+    #         "ftol": 1e-15,
+    #         "gtol": 1e-6,
+    #         "maxiter": 10000,
+    #         "maxfun": 100000,
+    #         "maxls": 50,
+    #         "maxcor": 20
+    #     }
+    # )
+    
+    # Recover original parameter units
+    scale = np.asarray(scale, dtype=float)
+    S = np.diag(scale)
 
-    return res
+    res_scaled.x = res_scaled.x * scale
+
+    res_scaled.jac = res_scaled.jac / scale
+
+    res_scaled.hess_inv = (
+        S @ np.asarray(res_scaled.hess_inv.todense()) @ S.T
+    )
+
+    return res_scaled
