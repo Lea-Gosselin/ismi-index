@@ -1,8 +1,13 @@
 from fismi.io import load_input, save_persistence, load_config
 from fismi.models import estimate_persistence
 from fismi.maths import rmse, localProjections, rollingLocalProjections
+from fismi.allocation import xStar, xStarOpt
 import matplotlib.pyplot as plt
-import matplotlib.pyplot as plt
+import yfinance as yf
+from matplotlib.colors import TwoSlopeNorm
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
 from matplotlib.ticker import AutoMinorLocator
 from fismi.maths import residual_diagnostics, plot_residual_diagnostics
 import pandas as pd
@@ -26,6 +31,9 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+from matplotlib.ticker import PercentFormatter
+import matplotlib.dates as mdates
 
 # Path
 ROOT = Path(__file__).resolve().parents[0]
@@ -172,7 +180,7 @@ for country in ["US"]:
     print(f"{len(metrics)} mois communs")
     print(corr_matrix.round(3))
     
-    # ============================================================
+# ============================================================
 # CORRELATION TABLE — LATEX EXPORT
 # ============================================================
     corr = corr_matrix.copy()
@@ -229,10 +237,12 @@ data["RegimeInteraction"] = (
     data["Positive"] * data["Persistent"]
 )
 
-data["Y"] = data["MoM"].shift(-1) # Observed
+# For OLS
+dataOls = data.copy()
+dataOls["Y"] = dataOls["MoM"].shift(-1) # Observed
 
 # Echantillon commun à toutes les spécifications
-data = data.dropna()
+dataOls = dataOls.dropna()
 
 # Spécifications
 formulas = [
@@ -246,7 +256,7 @@ formulas = [
 ]
 
 models = [
-    smf.ols(formula, data=data).fit(
+    smf.ols(formula, data=dataOls).fit(
         cov_type="HAC",
         cov_kwds={"maxlags": 12}
     )
@@ -275,9 +285,9 @@ print(table)
 horizons = [1, 3, 6, 12]
 
 for h in horizons:
-    data[f"Y_{h}"] = data["MoM"].shift(-h)
+    dataOls[f"Y_{h}"] = dataOls["MoM"].shift(-h)
 
-sample = data.dropna().copy()
+sample = dataOls.dropna().copy()
 
 modelsH = [
     smf.ols(
@@ -610,1092 +620,151 @@ plt.savefig(
 
 plt.show()
 
-    # Tests de prévision, In-Sample et OOS, headline YoY depuis 2002    
-    def ols(train, variables, cible): # AR
-        beta, _, _, _ = np.linalg.lstsq(train[variables], train[cible], rcond=None)
-        return beta
-    
-    def compareForecast(d, start="1997-01", test="2019-01"):
-        
-        """Tous les modèles reposent sur les prévisions d'inflation mensuelles. Cumulées. MoM et YoY en 100 dif. log. de prix."""
-        """d = Data doit comprendre les regresseurs, les variables observées."""
-        
-        y, m, ismi, irf, ismi_pos, ismi_neg = (d[c] for c in d.columns)
-        
-        # On vérifie la relation comptable entre MoM et YoY ; bloquant pour poursuivre sinon 
-        if ((m.rolling(12).sum() - y).abs() > 1e-5).any():
-            raise ValueError("Vérifier la cohérence MoM / YoY headline.")
-        
-        haut = irf.ge(0.10).astype(float).where(irf.notna()) # IRF > 10% alors au moins 1/5 d'un choc (quel qu'il soit) persiste au mois suivant
-        positif = (ismi > 0).astype(float).where(ismi.notna())
-        signaux = pd.DataFrame(
-            dict(ISMI=ismi,
-                 IRF=irf,
-                 haut=haut,
-                 positif=positif,
-                 ismi_pos=ismi_pos,
-                 ismi_neg=ismi_neg,
-                 interaction=haut*positif)
-            )
-        ar_data = pd.DataFrame(dict(const=1., m=m, lagged=m.shift(-1))).loc[start:].dropna()
-        ar_vars = ["const", "m"]
-        ar_is = ols(ar_data, ar_vars, "lagged") # x_{t+1} = c + b x_{t} + e_t
-        lignes = []
-
-        for h in (1, 3, 6, 12):           
-            base = pd.DataFrame({
-                "mom": m,
-                "mom_lag1": m.shift(1),
-                "y": y,
-            }, index=d.index)
-
-            x_base = list(base.columns)
-
-            specs = {
-                "Direct cumul. AR": x_base,
-                "ISMI": x_base + ["ismi_pos"],
-                "Median Filter": x_base + ["haut"],
-                "Regimes": x_base + ["positif", "haut", "interaction"],
-            }
-            
-            # Cible future et inflation déjà acquise à la date d'origine
-            acquis = m.rolling(12-h).sum() if h < 12 else 0.
-            obs = base.join(signaux).assign(
-                cumul=m.rolling(h).sum().shift(-h), # Cumul (obs.) \pi_{t+1} + \pi_{t+2} ... + \pi_{t+h} LHS eq. Direct
-                acquis=acquis,                      # Acquis d'inflation YoY en t avec horizon h 100 Log (P_t / P_{t+h-12})
-                realised=y.shift(-h),               # YoY réalisé forward-shifted pour le calcul des erreurs de prévision
-                start=m                             # MoM contemporain
-            ).dropna()
-            
-            obs = obs.loc[start:]
-            
-            directs_is = {nom: ols(obs, x, "cumul") for nom, x in specs.items()} # C(h)_t = c + \sum_i^h b_i x_{t-i} + e_t
-
-            for t, row in obs.iterrows():
-                for periode in ("In-sample", "OOS"):
-                    if periode == "In-sample":
-                        ar, directs = ar_is, directs_is
-                    else:
-                        if t < datetime.strptime(test, "%Y-%m"):
-                            continue
-                        # En t, seules les lignes s < t sont disponibles.
-                        train_ar = ar_data.loc[ar_data.index < t]
-                        ar = ols(train_ar, ar_vars, "lagged")
-
-                        # La ligne directe datée s utilise le cumul de s+1 à s+h.
-                        derniere_origine = t.to_period("M") - h
-                        train = obs.loc[obs.index.to_period("M") <= derniere_origine]
-                        directs = {
-                            nom: ols(train, x, "cumul")
-                            for nom, x in specs.items()
-                        }
-                    
-                    # AR(1) mensuel : partir de m_t, prévoir chaque MoM et les sommer.
-                    c, b = ar
-                    pi_t = row["start"]
-                    cumul_ar = sum(
-                        b**k * pi_t + c * sum(b**i for i in range(k))
-                        for k in range(1, h + 1)
-                    )
-
-                    ligne = {
-                        "Period": periode if periode == "In-sample" else f"OOS {test}",
-                        "Horizon": h,
-                        "Origin": t,
-                        "Cible": t + relativedelta(months=h),
-                        "Realised": row["realised"],
-                        "AR(1)": row["acquis"] + cumul_ar,
-                    }
-
-                    # Chaque régression directe prévoit déjà le cumul entier.
-                    for nom, x in specs.items():
-                        cumul_direct = row[x].to_numpy(dtype=float) @ directs[nom]
-                        ligne[nom] = row["acquis"] + cumul_direct
-
-                    lignes.append(ligne)
-
-        MODELES = ["AR(1)", "Direct cumul. AR", "ISMI", "Median Filter", "Regimes"]
-        previsions = pd.DataFrame(lignes)
-        erreurs = previsions[MODELES].sub(previsions["Realised"], axis=0)
-        groupes = [previsions["Period"], previsions["Horizon"]]
-        rmse = erreurs.pow(2).groupby(groupes).mean().pow(0.5)
-        tableau = rmse.add_prefix("RMSE ")
-        tableau.insert(0, "N", erreurs.groupby(groupes).size())
-        
-        for ref in MODELES[:2]:
-            gains = 100 * (1 - rmse.div(rmse[ref].replace(0, np.nan), axis=0))
-            tableau = tableau.join(gains.drop(columns=ref).add_suffix(f" : gain % vs {ref}"))
-                        
-        return tableau.reset_index(), previsions, signaux
-    
-    # Run the comparison
-    d = metrics[["CORE YoY", "CORE MoM", "ISMI", "TVP-ARMA IRF(1)"]].join(
-        ismiDf[["ISMI_Pos", "ISMI_Neg"]],
-        how="left",
-        validate="one_to_one",
-    ).sort_index()
-    
-    tableau, previsions, signaux = compareForecast(d, test="2019-01")
-    
-    # Représentation des prévisions In-Sample et OOS par horizon
-    for periode in ("In-sample", "OOS 2019-01"):
-        dfRes = previsions[previsions.Period == periode]
-        
-        for h in (1, 3, 6, 12):
-            dfResH = dfRes[dfRes.Horizon == h]
-            
-            fig, ax = plt.subplots(figsize=(16, 5))
-            line_infla, = ax.plot(
-                dfResH.Cible,
-                dfResH["Realised"]*100,
-                color="firebrick", lw=1.5, 
-                label=f"Year-on-year core inflation"
-            )
-                    
-            line_ar, = ax.plot(
-                dfResH.Cible,
-                dfResH["AR(1)"]*100,
-                linestyle="dotted",
-                color="black", lw=2, label="AR(1)"
-            )
-            
-            line_cumul, = ax.plot(
-                dfResH.Cible,
-                dfResH["Direct cumul. AR"]*100,
-                color="darkblue", lw=1.5, label="Direct cumulative AR"
-            )
-
-            line_ismi, = ax.plot(
-                dfResH.Cible,
-                dfResH["ISMI"]*100,
-                color="orange", lw=1.5, label="Direct cumulative AR - ISMI"
-            )
-            
-            line_irf, = ax.plot(
-                dfResH.Cible,
-                dfResH["Median Filter"]*100,
-                color="darkgreen", lw=1.5, label="Direct cumulative AR - IRF"
-            )
-            
-            line_regime, = ax.plot(
-                dfResH.Cible,
-                dfResH["Regimes"]*100,
-                color="darkgrey", lw=1.5, label="Direct cumulative AR - Regimes"
-            )
-        
-            ax.set(
-                title=f"{periode.upper()}: Observed and {h}-step forecast YoY core inflation",
-                ylabel="%",
-            )
-        
-            ax.legend(handles=[line_infla, line_ar, line_cumul, line_ismi, line_irf, line_regime], frameon=False)
-            ax.grid(alpha=0.2)
-        
-            plt.tight_layout()
-            plt.show()
-
-
-### 1) Economic value
-BLUE = "#2B3A67"
-LIGHT_BLUE = "#7596B5"
-MUTED = "#9CA3AF"
-INK = "#20252E"
-
-HORIZONS = [1, 3, 6, 12]
-OOS_START = pd.Timestamp("2019-01-01")
-
-OUTPUT = Path("EconomicValue")
-OUTPUT.mkdir(exist_ok=True)
-
-d = metrics[["Head. YoY", "Head. MoM","CORE YoY", "CORE MoM", "ISMI", "TVP-ARMA IRF(1)"]].join(
-    ismiDf[["ISMI_Pos", "ISMI_Neg"]],
-    how="left",
-    validate="one_to_one",
-).sort_index()
-df = d.copy().sort_index()
-df.index = pd.to_datetime(df.index).to_period("M").to_timestamp()
-
-# Vérification de la fréquence mensuelle
-assert df.index.is_unique
-
-df = df.asfreq("MS")
-
-for col in ["CORE MoM", "CORE YoY", "Head. MoM", "Head. YoY"]:
-    df[col] *= 100
-
-# ISMI conservé dans son unité initiale
-df["IRF"] = df["TVP-ARMA IRF(1)"]
-df["Weighted Momentum"] = df["ISMI"] * df["IRF"]
-
-REGIONS = {
-    "Core": ("CORE MoM", "CORE YoY"),
-    "Headline": ("Head. MoM", "Head. YoY")
-}
-
-
-
-
-def fit_ols(data, variables, hac=True):
-
-    X = sm.add_constant(
-        data[variables], has_constant="add"
-    )
-
-    model = sm.OLS(data["Y"], X)
-
-    if hac:
-        return model.fit(
-            cov_type="HAC",
-            cov_kwds={"maxlags": 12}
-        )
-
-    return model.fit()
-
-
-def stars(p):
-
-    if p < 0.01:
-        return "***"
-    elif p < 0.05:
-        return "**"
-    elif p < 0.10:
-        return "*"
-
-    return ""
-
-## A. Table 1 : Horse Race
 # ============================================================
-# TABLE 1 - HORSE RACE
+# INFLATION COMPASS — DYNAMIC PORTFOLIO OPTIMISATION
 # ============================================================
-
-specs = {
-    "Benchmark": ["MoM", "YoY"],
-
-    "Momentum": [
-        "MoM", "YoY", "ISMI"
-    ],
-
-    "Persistence": [
-        "MoM", "YoY", "IRF"
-    ],
-
-    "Additive": [
-        "MoM", "YoY", "ISMI", "IRF"
-    ],
-
-    "Weighted Momentum": [
-        "MoM", "YoY", "Weighted Momentum"
-    ],
-
-    "Full Interaction": [
-        "MoM", "YoY", "ISMI",
-        "IRF", "Weighted Momentum"
-    ]
-}
-
-table1 = {}
-horseRaceModels = {}
-
-for inflation, (mom, yoy) in REGIONS.items():
-
-    data = df.rename(columns={
-        mom: "MoM",
-        yoy: "YoY"
-    }).copy()
-
-    data["Y"] = data["MoM"].shift(-1)
-
-    data = data[
-        ["Y", "MoM", "YoY", "ISMI",
-         "IRF", "Weighted Momentum"]
-    ].dropna()
-
-    columns = {}
-
-    for name, variables in specs.items():
-
-        model = fit_ols(data, variables)
-
-        horseRaceModels[(inflation, name)] = model
-
-        row = {}
-
-        for variable in model.params.index:
-
-            row[variable] = (
-                f"{model.params[variable]:.4f}"
-                f"{stars(model.pvalues[variable])}"
-            )
-
-            row[f"SE {variable}"] = (
-                f"({model.bse[variable]:.4f})"
-            )
-
-        row["Observations"] = int(model.nobs)
-        row["R2"] = round(model.rsquared, 4)
-        row["Adj. R2"] = round(model.rsquared_adj, 4)
-        row["AIC"] = round(model.aic, 2)
-        row["BIC"] = round(model.bic, 2)
-
-        columns[name] = row
-
-    order = [
-        "const", "SE const",
-        "MoM", "SE MoM",
-        "YoY", "SE YoY",
-        "ISMI", "SE ISMI",
-        "IRF", "SE IRF",
-        "Weighted Momentum", "SE Weighted Momentum",
-        "Observations", "R2", "Adj. R2", "AIC", "BIC"
-    ]
-
-    table1[inflation] = (
-        pd.DataFrame(columns)
-        .reindex(order)
-        .fillna("")
-    )
-
-    print(f"\nTABLE 1 - {inflation.upper()}")
-    print(table1[inflation].to_string())
-
-
-## B. Table 2 : in-sample forecasts
-# ============================================================
-# TABLE 2 - MULTI-HORIZON REGRESSIONS
-# ============================================================
-
-table2 = {}
-horizonModels = {}
-coefficients = []
-
-for inflation, (mom, yoy) in REGIONS.items():
-
-    data = df.rename(columns={
-        mom: "MoM",
-        yoy: "YoY"
-    }).copy()
-
-    variables = ["MoM", "YoY", "Weighted Momentum"]
-
-    # Echantillon commun entre horizons
-    for h in HORIZONS:
-        data[f"Y_{h}"] = data["MoM"].shift(-h)
-
-    data = data[
-        variables + [f"Y_{h}" for h in HORIZONS]
-    ].dropna()
-
-    columns = {}
-
-    for h in HORIZONS:
-
-        sample = data[variables].copy()
-        sample["Y"] = data[f"Y_{h}"]
-
-        model = fit_ols(sample, variables)
-        horizonModels[(inflation, h)] = model
-
-        row = {}
-
-        for variable in model.params.index:
-
-            row[variable] = (
-                f"{model.params[variable]:.4f}"
-                f"{stars(model.pvalues[variable])}"
-            )
-
-            row[f"SE {variable}"] = (
-                f"({model.bse[variable]:.4f})"
-            )
-
-        row["Observations"] = int(model.nobs)
-        row["Adj. R2"] = round(model.rsquared_adj, 4)
-        row["BIC"] = round(model.bic, 2)
-
-        columns[f"{h}M"] = row
-
-        ci = model.conf_int(alpha=0.10).loc[
-            "Weighted Momentum"
-        ]
-
-        coefficients.append({
-            "Inflation": inflation,
-            "Horizon": h,
-            "Beta": model.params["Weighted Momentum"],
-            "SE": model.bse["Weighted Momentum"],
-            "P-value": model.pvalues["Weighted Momentum"],
-            "CI Lower": ci.iloc[0],
-            "CI Upper": ci.iloc[1]
-        })
-
-    table2[inflation] = pd.DataFrame(columns)
-
-    print(f"\nTABLE 2 - {inflation.upper()}")
-    print(table2[inflation].to_string())
-
-coefficients = pd.DataFrame(coefficients)
-
-## Figure 
-fig, ax = plt.subplots(figsize=(10, 5))
-
-for inflation, color in [
-    ("Core", BLUE),
-    ("Headline", LIGHT_BLUE)
-]:
-
-    c = coefficients[
-        coefficients["Inflation"] == inflation
-    ].sort_values("Horizon")
-
-    x = c["Horizon"].values
-    beta = c["Beta"].values
-
-    ax.plot(x, beta, "o-", color=color,
-            lw=2, label=inflation)
-
-    ax.fill_between(
-        x,
-        c["CI Lower"],
-        c["CI Upper"],
-        color=color,
-        alpha=0.12
-    )
-
-ax.axhline(0, color=INK, lw=0.8, ls="--")
-
-ax.set_xticks(HORIZONS)
-ax.set_xlabel("Forecast horizon (months)")
-ax.set_ylabel("Estimated coefficient")
-
-ax.set_title(
-    "Predictive content of persistent inflation shocks",
-    loc="left", fontweight="bold"
-)
-
-ax.legend(frameon=False)
-ax.spines[["top", "right"]].set_visible(False)
-
-plt.tight_layout()
-plt.savefig(OUTPUT / "Coefficients.png", dpi=300)
-plt.show()
-
-
-# ============================================================
-# TABLE 3 - YoY FORECASTING
-# ============================================================
-
-# True si MoM sont des différences de log-prix
-# False si MoM sont calculés avec pct_change()
-LOG_INFLATION = True
-
-forecastSpecs = {
-    "AR(1)": ["MoM"],
-
-    "AR(1) + ISMI": [
-        "MoM", "ISMI"
-    ],
-
-    "Weighted Momentum": [
-        "MoM", "Weighted Momentum"
-    ]
-}
-
-allForecasts = []
-allResults = []
-
-for inflation, (mom, yoy) in REGIONS.items():
-
-    base = df.rename(columns={
-        mom: "MoM",
-        yoy: "YoY"
-    }).copy()
-
-    # Conversion en log-growth, en points de pourcentage
-    if LOG_INFLATION:
-        base["LogMoM"] = base["MoM"]
-    else:
-        base["LogMoM"] = 100 * np.log1p(
-            base["MoM"] / 100
-        )
-
-    for h in HORIZONS:
-
-        data = base.copy()
-
-        # Inflation cumulée FUTURE sur h mois
-        data["Y"] = sum(
-            data["LogMoM"].shift(-j)
-            for j in range(1, h + 1)
-        )
-
-        # Inflation déjà connue entrant dans le YoY futur
-        if h < 12:
-            data["Known"] = (
-                data["LogMoM"].rolling(12 - h).sum()
-            )
-        else:
-            data["Known"] = 0.0
-
-        data["Target"] = (
-            data.index + pd.DateOffset(months=h)
-        )
-
-        # YoY reconstruit effectivement réalisé
-        data["Realised"] = data["Known"] + data["Y"]
-
-        def to_yoy(x):
-            if LOG_INFLATION:
-                return x
-            return 100 * np.expm1(x / 100)
-
-        data = data[
-            ["Y", "Known", "Realised", "Target",
-             "MoM", "ISMI", "Weighted Momentum"]
-        ].dropna()
-
-        # ----------------------------------------------------
-        # IN-SAMPLE
-        # ----------------------------------------------------
-
-        predIS = pd.DataFrame(index=data.index)
-
-        predIS["Realised"] = to_yoy(data["Realised"])
-        predIS["Target"] = data["Target"]
-
-        for name, variables in forecastSpecs.items():
-
-            model = fit_ols(data, variables, hac=False)
-
-            predIS[name] = to_yoy(
-                data["Known"] + model.fittedvalues
-            )
-
-        predIS["Period"] = "In-sample"
-
-        # ----------------------------------------------------
-        # OUT-OF-SAMPLE
-        # ----------------------------------------------------
-
-        predictions = []
-
-        for origin in data.index:
-
-            if origin < OOS_START:
-                continue
-
-            # Toutes les cibles d'estimation
-            # doivent être connues à la date origin
-            train = data.loc[
-                data["Target"] <= origin
-            ]
-
-            if len(train) < 60:
-                continue
-
-            test = data.loc[[origin]]
-
-            row = {
-                "Origin": origin,
-                "Target": test["Target"].iloc[0],
-                "Realised": to_yoy(
-                    test["Realised"].iloc[0]
-                )
-            }
-
-            for name, variables in forecastSpecs.items():
-
-                model = fit_ols(
-                    train, variables, hac=False
-                )
-
-                X_test = sm.add_constant(
-                    test[variables],
-                    has_constant="add"
-                )
-
-                predictedCum = (
-                    model.predict(X_test).iloc[0]
-                )
-
-                row[name] = to_yoy(
-                    test["Known"].iloc[0] + predictedCum
-                )
-
-            predictions.append(row)
-
-        if not predictions:
-            continue
-
-        predOOS = (
-            pd.DataFrame(predictions)
-            .set_index("Origin")
-        )
-
-        predOOS["Period"] = "OOS 2019+"
-
-        # ----------------------------------------------------
-        # EVALUATION
-        # ----------------------------------------------------
-
-        for pred in [predIS, predOOS]:
-
-            period = pred["Period"].iloc[0]
-
-            rmseBase = np.sqrt(np.mean(
-                (pred["Realised"] - pred["AR(1)"])**2
-            ))
-
-            for name in forecastSpecs:
-
-                errors = pred["Realised"] - pred[name]
-
-                rmse = np.sqrt(np.mean(errors**2))
-
-                allResults.append({
-                    "Inflation": inflation,
-                    "Period": period,
-                    "Horizon": h,
-                    "Model": name,
-                    "N": len(pred),
-                    "RMSE": rmse,
-                    "MAE": np.mean(np.abs(errors)),
-                    "RMSE Gain (%)":
-                        100 * (1 - rmse / rmseBase),
-                    "OOS R2 (%)":
-                        100 * (1 - (rmse / rmseBase)**2)
-                        if period == "OOS 2019+"
-                        else np.nan
-                })
-
-            pred = pred.copy()
-            pred["Inflation"] = inflation
-            pred["Horizon"] = h
-            pred.index.name = "Origin"
-
-            allForecasts.append(pred.reset_index())
-
-
-forecasts = pd.concat(
-    allForecasts, ignore_index=True
-)
-
-forecastResults = pd.DataFrame(allResults)
-
-# ============================================================
-# TABLE 3 - FORMATTING
-# ============================================================
-
-table3 = {}
-
-for inflation in REGIONS:
-
-    sub = forecastResults[
-        forecastResults["Inflation"] == inflation
-    ]
-
-    table3[inflation] = sub.pivot(
-        index=["Period", "Model"],
-        columns="Horizon",
-        values=["RMSE", "RMSE Gain (%)"]
-    ).round(3)
-
-    print(f"\nTABLE 3 - {inflation.upper()}")
-    print(table3[inflation].to_string())
-
-# ============================================================
-# FIGURE 1 - ACTUAL VS PREDICTED INFLATION
-# ============================================================
-
-oos = forecasts[
-    forecasts["Period"] == "OOS 2019+"
-].copy()
-
-MODEL_COLORS = {
-    "AR(1)": MUTED,
-    "AR(1) + ISMI": LIGHT_BLUE,
-    "Weighted Momentum": BLUE
-}
-
-for inflation in REGIONS:
-
-    fig, axes = plt.subplots(
-        2, 2,
-        figsize=(15, 8),
-        sharex=True,
-        constrained_layout=True
-    )
-
-    for h, ax in zip(HORIZONS, axes.flat):
-
-        p = oos[
-            (oos["Inflation"] == inflation)
-            & (oos["Horizon"] == h)
-        ].sort_values("Target")
-
-        ax.plot(
-            p["Target"], p["Realised"],
-            color=INK, lw=2,
-            label="Actual inflation"
-        )
-
-        for name, color in MODEL_COLORS.items():
-
-            ax.plot(
-                p["Target"], p[name],
-                color=color,
-                lw=1.8 if name == "Weighted Momentum" else 1.2,
-                ls="--" if name == "AR(1)" else "-",
-                label=name
-            )
-
-        gain = forecastResults.loc[
-            (forecastResults["Inflation"] == inflation)
-            & (forecastResults["Period"] == "OOS 2019+")
-            & (forecastResults["Horizon"] == h)
-            & (forecastResults["Model"] == "Weighted Momentum"),
-            "RMSE Gain (%)"
-        ].iloc[0]
-
-        ax.set_title(f"{h}-month ahead", loc="left")
-
-        ax.text(
-            0.98, 0.96,
-            f"RMSE gain: {gain:+.1f}%",
-            transform=ax.transAxes,
-            ha="right", va="top",
-            color=BLUE,
-            fontweight="bold"
-        )
-
-        ax.set_ylabel("Inflation YoY (%)")
-        ax.spines[["top", "right"]].set_visible(False)
-
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-
-    fig.legend(
-        handles, labels,
-        loc="outside lower center",
-        ncol=4, frameon=False
-    )
-
-    fig.suptitle(
-        f"US {inflation.lower()} inflation — "
-        "Out-of-sample forecasts",
-        fontsize=16, fontweight="bold"
-    )
-
-    plt.savefig(
-        OUTPUT / f"Figure 1 - {inflation}.png",
-        dpi=300, bbox_inches="tight"
-    )
-
-    plt.show()
-
-# ============================================================
-# FIGURE 2 - CUMULATIVE SQUARED ERROR DIFFERENTIAL
-# ============================================================
-
-for inflation in REGIONS:
-
-    fig, axes = plt.subplots(
-        2, 2,
-        figsize=(15, 8),
-        sharex=True,
-        constrained_layout=True
-    )
-
-    for h, ax in zip(HORIZONS, axes.flat):
-
-        p = oos[
-            (oos["Inflation"] == inflation)
-            & (oos["Horizon"] == h)
-        ].sort_values("Target")
-
-        benchmarkErrors = (
-            p["Realised"] - p["AR(1)"]
-        )**2
-
-        for name, color in [
-            ("AR(1) + ISMI", LIGHT_BLUE),
-            ("Weighted Momentum", BLUE)
-        ]:
-
-            modelErrors = (
-                p["Realised"] - p[name]
-            )**2
-
-            cssed = (
-                benchmarkErrors - modelErrors
-            ).cumsum()
-
-            ax.plot(
-                p["Target"],
-                cssed,
-                color=color,
-                lw=2,
-                label=name
-            )
-
-        ax.axhline(0, color=INK, lw=0.8, ls="--")
-
-        ax.set_title(f"{h}-month ahead", loc="left")
-        ax.set_ylabel("Cumulative error differential (pp²)")
-
-        ax.spines[["top", "right"]].set_visible(False)
-
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-
-    fig.legend(
-        handles, labels,
-        loc="outside lower center",
-        ncol=2, frameon=False
-    )
-
-    fig.suptitle(
-        f"US {inflation.lower()} inflation — "
-        "Cumulative forecasting gains",
-        fontsize=16, fontweight="bold"
-    )
-
-    plt.savefig(
-        OUTPUT / f"Figure 2 - {inflation}.png",
-        dpi=300, bbox_inches="tight"
-    )
-
-    plt.show()
-
-# ============================================================
-# FIGURE 3 - RELATIVE FORECASTING PERFORMANCE
-# ============================================================
-
-fig, axes = plt.subplots(
-    1, 2,
-    figsize=(14, 5),
-    sharey=True,
-    constrained_layout=True
-)
-
-x = np.arange(len(HORIZONS))
-width = 0.32
-
-for inflation, ax in zip(REGIONS, axes):
-
-    r = forecastResults[
-        (forecastResults["Inflation"] == inflation)
-        & (forecastResults["Period"] == "OOS 2019+")
-    ].pivot(
-        index="Horizon",
-        columns="Model",
-        values="RMSE Gain (%)"
-    ).reindex(HORIZONS)
-
-    bars1 = ax.bar(
-        x - width / 2,
-        r["AR(1) + ISMI"],
-        width=width,
-        color=LIGHT_BLUE,
-        label="ISMI"
-    )
-
-    bars2 = ax.bar(
-        x + width / 2,
-        r["Weighted Momentum"],
-        width=width,
-        color=BLUE,
-        label="ISMI × IRF(1)"
-    )
-
-    ax.bar_label(
-        bars1, fmt="%.1f", padding=3, fontsize=10
-    )
-
-    ax.bar_label(
-        bars2, fmt="%.1f", padding=3, fontsize=10,
-        fontweight="bold"
-    )
-
-    ax.axhline(0, color=INK, lw=0.8)
-
-    ax.set_xticks(x, [f"{h}M" for h in HORIZONS])
-    ax.set_title(inflation, loc="left", fontweight="bold")
-    ax.set_xlabel("Forecast horizon")
-
-    ax.spines[["top", "right"]].set_visible(False)
-    ax.margins(y=0.18)
-
-axes[0].set_ylabel("RMSE improvement vs AR(1) (%)")
-
-handles, labels = axes[0].get_legend_handles_labels()
-
-fig.legend(
-    handles, labels,
-    loc="outside lower center",
-    ncol=2, frameon=False
-)
-
-fig.suptitle(
-    "Does persistence enhance inflation forecasts?",
-    fontsize=16, fontweight="bold"
-)
-
-plt.savefig(
-    OUTPUT / "Figure 3 - Relative Performance.png",
-    dpi=300, bbox_inches="tight"
-)
-
-plt.show()
-
-
-
-
-
-### Backtest
-
-import yfinance as yf
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-
-from scipy.optimize import minimize
+# Actif sans risque
+SAFE = "BIL"
 
 assets = [
-    "SPY",   # US equities
-    "IEF",   # Intermediate Treasuries
-    "TLT",   # Long Treasuries
-    "TIP",   # Inflation-linked bonds
-    "GLD",   # Gold
-    "DBC",   # Commodities
-    "BIL"    # Cash proxy
+    "^SP500TR", # S&P 500 Total Return Index
+    "IEF",      # Intermediate (7-10Y iShares 7-10 Year Treasury Bond)
+    "TLT",      # LT Treasuries (iShares 20+ Year Treasury Bond)
+    "TIP",      # Inflation-linked bonds (iShares TIPS Bond ETF)
+    "GLD",      # Gold (LBMA Gold Price PM)
+    "DBC",      # Commodities (DBIQ Optimum Yield Diversified Commodity Index Excess Return)
+    SAFE        # Cash proxy (Bloomberg 1-3 Month T-Bill Index)
 ]
 
+# Actifs risqués
+RISKY = [a for a in assets if a != SAFE]
+N = len(RISKY)
+cost = 0.001
+
+# Starting values : 2007-05
 prices = yf.download(
     assets,
-    start="2007-01-01",
+    start=data.index[0],
+    end=pd.Timestamp.today().to_period("M").start_time.strftime("%Y-%m-%d"),    # Excludes the current month if still ongoing
     auto_adjust=True,
     progress=False
 )["Close"]
 
-monthlyPrices = prices.resample("ME").last()
+monthlyPrices = prices.resample("ME").last()    # Prices
 
-returns = monthlyPrices.pct_change(
+returns = monthlyPrices.pct_change(             # Returns (monthly)
     fill_method=None
 ).dropna()
 
 returns.index = returns.index.to_period("M")
-
 returns = returns[assets]
 
-# Signaux
-signals = d[[
-    "ISMI", "TVP-ARMA IRF(1)"
-]].copy().sort_index()
+# Attention : on utilise les signaux de t-1 en t pour prédire t+1 (poids appliqués pour la période suivante, rendements attendus...)
+signals = data["Regime"].copy()
+signals.index = signals.index.to_period("M")
+signals.index += 1
 
-signals.index = pd.to_datetime(
-    signals.index
-).to_period("M")
+dataAllocation = returns.join(signals).dropna() # Rendements de t, signaux de t-1 correspondant comme proxy pour l'inflation en t, et extrapolation du régime pour t+1
 
-signals = signals.rename(columns={
-    "TVP-ARMA IRF(1)": "IRF"
-}).asfreq("M")
+# Conditional descriptive statistics
+def regime_metrics(r, colRf=SAFE):
 
-signals["Weighted Momentum"] = (
-    signals["ISMI"] * signals["IRF"]
-)
+    # Rendements excédentaires
+    excess = r.sub(r[colRf], axis=0)
 
-# Seuil estimé uniquement avec les observations passées
-signals["Median IRF"] = (
-    signals["IRF"]
-    .expanding(min_periods=24)
-    .median()
-    .shift(1)
-)
+    return pd.DataFrame({
+        "Return": 12 * r.mean() * 100,
+        "Excess Return": 12 * excess.mean() * 100,
+        "Volatility": np.sqrt(12) * r.std() * 100,
+        "Sharpe": (
+            np.sqrt(12) * excess.mean()
+            / excess.std().replace(0, np.nan)
+        ),
+        "N": r.count()
+    })
 
-conditions = [
-    (signals["ISMI"] > 0)
-    & (signals["IRF"] > signals["Median IRF"]),
+def regime_varcov(r):
+    return r.cov()
 
-    (signals["ISMI"] > 0)
-    & (signals["IRF"] <= signals["Median IRF"]),
+def cov_to_corr(cov):
+    std = np.sqrt(np.diag(cov))
+    corr = cov / np.outer(std, std)
+    corr = pd.DataFrame(corr, index=cov.index, columns=cov.columns)
+    return corr
 
-    (signals["ISMI"] <= 0)
-    & (signals["IRF"] > signals["Median IRF"]),
-
-    (signals["ISMI"] <= 0)
-    & (signals["IRF"] <= signals["Median IRF"])
-]
-
-regimeNames = [
-    "Inflation Persistent",
-    "Inflation Transitory",
-    "Disinflation Persistent",
-    "Disinflation Transitory"
-]
-
-signals["Regime"] = np.select(
-    conditions,
-    regimeNames,
-    default="Unknown"
-)
-
-# Standardisation historique
-for col in ["ISMI", "Weighted Momentum"]:
-
-    mean = signals[col].expanding(
-        min_periods=24
-    ).mean().shift(1)
-
-    std = signals[col].expanding(
-        min_periods=24
-    ).std().shift(1)
-
-    signals[f"Z_{col}"] = (
-        (signals[col] - mean) / std
-    ).clip(-3, 3)
-
-# Décalage de publication :
-# à la fin du mois t, on utilise le signal de t-1.
-# C'est une approximation prudente à vérifier
-# avec les véritables dates de publication.
-
-signals = signals.shift(1)
-
-# Résultats boussole
-futureReturns = returns.shift(-1)
-
-excessReturns = futureReturns.sub(
-    futureReturns["BIL"],
-    axis=0
-)
-
-regimeData = excessReturns.join(
-    signals["Regime"]
+# Statistiques
+results = []
+varcovMat = {}
+varcorrMat = {}
+excess = {}
+excessReturns = dataAllocation[assets].sub(dataAllocation[SAFE], axis=0).join(
+    dataAllocation["Regime"]
 ).dropna()
 
-regimeData = regimeData[
-    regimeData["Regime"] != "Unknown"
+for regime in regime_order:
+    return_regime = dataAllocation.loc[
+        dataAllocation["Regime"] == regime,
+        returns.columns
+    ]
+    
+    excess_regime = excessReturns.loc[
+        excessReturns["Regime"] == regime,
+        returns.columns
+    ]
+
+    metrics = regime_metrics(return_regime, SAFE)
+
+    metrics["Regime"] = regime
+    metrics.index.name = "Asset"
+
+    results.append(metrics.reset_index())
+
+    # Excess return
+    excess[regime] = excess_regime.mean()
+    
+    # Variance-covariance
+    varcov = regime_varcov(return_regime)
+    varcovMat[regime] = varcov
+
+    # Correlations
+    varcorrMat[regime] = cov_to_corr(varcov)
+    
+results = pd.concat(results, ignore_index=True)
+
+metric_order = [
+    "Return",
+    "Excess Return",
+    "Volatility",
+    "Sharpe"
 ]
 
-regimePerformance = (
-    regimeData
-    .groupby("Regime")[assets]
-    .mean() * 12 * 100
+table = results.pivot(
+    index="Asset",
+    columns="Regime",
+    values=metric_order
+).swaplevel(0, 1, axis=1)
+
+table = table.reindex(
+    index=returns.columns,
+    columns=pd.MultiIndex.from_product([
+        regime_order,
+        metric_order
+    ])
 )
 
-regimeCounts = regimeData.groupby(
-    "Regime"
-).size()
+print(table.round(2))
 
-print("Annualised mean excess returns (%)")
-print(regimePerformance.round(2))
+# Figure - Conditional returns heatmap
+matrix = results.pivot(
+    columns="Asset",
+    index="Regime",
+    values="Return"
+).reindex(
+    columns=returns.columns,
+    index=regime_order
+)
 
-print("\nObservations per regime")
-print(regimeCounts)
-
-# Figure
-import matplotlib.pyplot as plt
-
-matrix = regimePerformance.reindex(regimeNames)
-
+# Heatmap des performances par régime
 fig, ax = plt.subplots(figsize=(12, 5))
 
 limit = np.nanmax(np.abs(matrix.values))
@@ -1744,722 +813,481 @@ ax.set_title(
 plt.tight_layout()
 plt.show()
 
-# Rendements espérés conditionnels
-RISKY = [a for a in assets if a != "BIL"]
 
-strategies = [
-    "Unconditional",
-    "Momentum",
-    "Weighted Momentum",
-    "Inflation Compass"
-]
-
-def expected_returns(train, current, strategy):
-
-    Y = train[RISKY].values
-    historicalMean = Y.mean(axis=0)
-
-    if strategy == "Unconditional":
-        return historicalMean
-
-    if strategy in ["Momentum", "Weighted Momentum"]:
-
-        col = (
-            "Z_ISMI"
-            if strategy == "Momentum"
-            else "Z_Weighted Momentum"
-        )
-
-        X = np.column_stack([
-            np.ones(len(train)),
-            train[col].values
-        ])
-
-        coefficients = np.linalg.lstsq(
-            X, Y, rcond=None
-        )[0]
-
-        predicted = (
-            coefficients[0]
-            + coefficients[1] * current[col]
-        )
-
-        # Shrinkage de la prévision conditionnelle
-        return (
-            0.5 * historicalMean
-            + 0.5 * predicted
-        )
-
-    if strategy == "Inflation Compass":
-
-        subset = train[
-            train["Regime"] == current["Regime"]
-        ]
-
-        n = len(subset)
-
-        if n == 0:
-            return historicalMean
-
-        regimeMean = subset[RISKY].mean().values
-
-        # Shrinkage : 24 pseudo-observations
-        weight = n / (n + 24)
-
-        return (
-            weight * regimeMean
-            + (1 - weight) * historicalMean
-        )
-
-
-# Backtest
-COST = 0.001
-MAX_WEIGHT = 0.40
-
-def optimal_weights(mu, cov, previous):
-
-    n = len(mu)
-
-    def objective(w):
-
-        riskyWeights = w[:n]
-
-        turnover = np.abs(w - previous).sum()
-
-        expectedExcess = (
-            riskyWeights @ mu
-            - COST * turnover
-        )
-
-        volatility = np.sqrt(
-            riskyWeights @ cov @ riskyWeights
-        )
-
-        if volatility < 1e-8:
-            return 0.0
-
-        return -expectedExcess / volatility
-
-    bounds = (
-        [(0, MAX_WEIGHT)] * n
-        + [(0, 1)]
-    )
-
-    constraints = [{
-        "type": "eq",
-        "fun": lambda w: w.sum() - 1
-    }]
-
-    initial = np.ones(n + 1) / (n + 1)
-
-    solution = minimize(
-        objective,
-        initial,
-        method="SLSQP",
-        bounds=bounds,
-        constraints=constraints,
-        options={"maxiter": 300, "ftol": 1e-10}
-    )
-
-    if not solution.success:
-        return previous.copy()
-
-    if objective(solution.x) >= 0:
-        # Pas de rendement excédentaire net attendu
-        # dans cette solution : conserver du cash
-        cash = np.zeros(n + 1)
-        cash[-1] = 1
-
-        # Comparer également le coût d'un passage au cash
-        if (
-            solution.x[:n] @ mu
-            - COST * np.abs(solution.x - previous).sum()
-            <= -COST * np.abs(cash - previous).sum()
-        ):
-            return cash
-
-    return solution.x
-
-# Backtest récursif
-assetOrder = RISKY + ["BIL"]
-
-data = signals[[
-    "Z_ISMI",
-    "Z_Weighted Momentum",
-    "Regime"
-]].join(
-    excessReturns[RISKY]
-).dropna()
-
-data = data[
-    data["Regime"] != "Unknown"
-]
-
-portfolioReturns = []
-portfolioWeights = []
-
-for strategy in strategies:
-
-    previous = np.ones(len(assetOrder)) / len(assetOrder)
-
-    for origin in data.index:
-
-        if origin < pd.Period("2019-01", freq="M"):
-            continue
-
-        target = origin + 1
-
-        if target not in returns.index:
-            continue
-
-        # Les rendements futurs associés aux anciennes
-        # origines doivent déjà être connus.
-        train = data.loc[data.index < origin]
-
-        if len(train) < 60:
-            continue
-
-        current = data.loc[origin]
-
-        mu = expected_returns(
-            train, current, strategy
-        )
-
-        covarianceSample = (
-            returns.loc[:origin, RISKY]
-            .sub(returns.loc[:origin, "BIL"], axis=0)
-            .tail(60)
-        )
-
-        cov = covarianceSample.cov().values
-
-        cov = (
-            0.9 * cov
-            + 0.1 * np.diag(np.diag(cov))
-        )
-
-        w = optimal_weights(mu, cov, previous)
-
-        realised = returns.loc[
-            target, assetOrder
-        ].values
-
-        turnover = np.abs(w - previous).sum()
-        costs = COST * turnover
-
-        grossReturn = w @ realised
-
-        # Les frais sont payés au moment du rééquilibrage
-        netReturn = (1 - costs) * (1 + grossReturn) - 1
-
-        portfolioReturns.append({
-            "Strategy": strategy,
-            "Date": target,
-            "Return": netReturn,
-            "Risk Free": returns.loc[target, "BIL"],
-            "Turnover": turnover,
-            "Costs": costs
-        })
-
-        portfolioWeights.append({
-            "Strategy": strategy,
-            "Date": target,
-            **dict(zip(assetOrder, w))
-        })
-
-        # Dérive des poids entre deux rééquilibrages
-        previous = (
-            w * (1 + realised)
-            / (1 + grossReturn)
-        )
-
-portfolioReturns = pd.DataFrame(portfolioReturns)
-portfolioWeights = pd.DataFrame(portfolioWeights)
-
-# Tableau final des performances
-def performance_stats(p):
-
-    r = p["Return"]
-    rf = p["Risk Free"]
-
-    excess = r - rf
-
-    wealth = (1 + r).cumprod()
-    peak = wealth.cummax().clip(lower=1)
-    drawdown = wealth / peak - 1
-
-    annualReturn = wealth.iloc[-1]**(
-        12 / len(r)
-    ) - 1
-
-    annualVol = r.std() * np.sqrt(12)
-
-    sharpe = (
-        excess.mean() / excess.std() * np.sqrt(12)
-        if excess.std() > 0
-        else np.nan
-    )
-
-    return pd.Series({
-        "Annual Return (%)": annualReturn * 100,
-        "Annual Vol (%)": annualVol * 100,
-        "Net Sharpe": sharpe,
-        "Max Drawdown (%)": drawdown.min() * 100,
-        "Annual Turnover (%)":
-            p["Turnover"].mean() * 12 * 100,
-        "Annual Trading Costs (bps)":
-            p["Costs"].mean() * 12 * 10000
-    })
-
-performance = (
-    portfolioReturns
-    .groupby("Strategy")
-    .apply(performance_stats)
-)
-
-print(performance.round(3))
-
-# Graphiques financiers
-r = portfolioReturns.pivot(
-    index="Date",
-    columns="Strategy",
-    values="Return"
-).dropna()
-
-r.index = r.index.to_timestamp("M")
-
-wealth = (1 + r).cumprod()
-drawdown = wealth / wealth.cummax().clip(lower=1) - 1
-
-colors = {
-    "Unconditional": "#9CA3AF",
-    "Momentum": "#7596B5",
-    "Weighted Momentum": "#2B3A67",
-    "Inflation Compass": "#B89B72"
-}
-
-fig, ax = plt.subplots(figsize=(14, 6))
-
-for strategy in strategies:
-
-    ax.plot(
-        wealth.index,
-        wealth[strategy],
-        color=colors[strategy],
-        lw=2,
-        label=strategy
-    )
-
-ax.set_title(
-    "Inflation-based asset allocation — Net performance",
-    loc="left", fontweight="bold"
-)
-
-ax.set_ylabel("Portfolio value (initial capital = 1)")
-ax.legend(frameon=False)
-ax.spines[["top", "right"]].set_visible(False)
-
-plt.show()
-
-fig, ax = plt.subplots(figsize=(14, 4))
-
-for strategy in strategies:
-
-    ax.plot(
-        drawdown.index,
-        drawdown[strategy] * 100,
-        color=colors[strategy],
-        lw=1.6,
-        label=strategy
-    )
-
-ax.set_title("Portfolio drawdowns", loc="left")
-ax.set_ylabel("Drawdown (%)")
-ax.legend(frameon=False)
-
-plt.show()
-
-# Allocation dynamique de la boussole
-w = portfolioWeights[
-    portfolioWeights["Strategy"] == "Inflation Compass"
-].set_index("Date")[assetOrder]
-
-w.index = w.index.to_timestamp("M")
-
-w.plot.area(
-    figsize=(14, 5),
-    linewidth=0,
-    title="Inflation Compass — Dynamic asset allocation"
-)
-
-plt.ylabel("Portfolio weight")
-plt.show()
-
-
-### Markov-Switching
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-
-from hmmlearn.hmm import GaussianHMM
-from sklearn.preprocessing import StandardScaler
-
-# ============================================================
-# DATA
-# ============================================================
-
-data = d[["ISMI", "TVP-ARMA IRF(1)"]].copy()
-
-data = data.rename(columns={
-    "TVP-ARMA IRF(1)": "IRF"
-}).sort_index()
-
-data.index = pd.to_datetime(data.index).to_period("M")
-data = data.asfreq("M")
-
-# Ne pas traiter deux mois non consécutifs
-# comme deux observations consécutives
-assert not data.isna().any().any(), "Missing observations"
-
-scaler = StandardScaler()
-X = scaler.fit_transform(data)
-
-# ============================================================
-# INITIALISATION DES QUATRE REGIMES
-# ============================================================
-
-initialMeans = np.array([
-    [-1, -1],   # Disinflation Transitory
-    [-1,  1],   # Disinflation Persistent
-    [ 1, -1],   # Inflation Transitory
-    [ 1,  1]    # Inflation Persistent
-])
-
-P0 = np.full((4, 4), 0.1 / 3)
-np.fill_diagonal(P0, 0.9)
-
-# ============================================================
-# MULTI-START MAXIMUM LIKELIHOOD
-# ============================================================
-
-bestModel = None
-bestLL = -np.inf
-
-for seed in range(50):
-
-    rng = np.random.default_rng(seed)
-
-    model = GaussianHMM(
-        n_components=4,
-        covariance_type="diag",
-        n_iter=500,
-        tol=1e-5,
-        random_state=seed,
-        min_covar=1e-4,
-        init_params="",
-        params="stmc"
-    )
-
-    model.startprob_ = np.full(4, 0.25)
-    model.transmat_ = P0.copy()
-
-    model.means_ = (
-        initialMeans
-        + rng.normal(0, 0.3, size=(4, 2))
-    )
-
-    model.covars_ = np.ones((4, 2))
-
-    try:
-
-        model.fit(X)
-        ll = model.score(X)
-
-        if np.isfinite(ll) and ll > bestLL:
-            bestLL = ll
-            bestModel = model
-
-    except (ValueError, FloatingPointError):
-        continue
-
-if bestModel is None:
-    raise RuntimeError("No valid HMM solution")
-
-model = bestModel
-
-print("Log-Likelihood:", bestLL)
-print("AIC:", model.aic(X))
-print("BIC:", model.bic(X))
-print("Convergence:", model.monitor_.converged)
-
-means = pd.DataFrame(
-    scaler.inverse_transform(model.means_),
-    columns=["Mean ISMI", "Mean IRF"]
-)
-
-means["Expected Duration"] = (
-    1 / (1 - np.diag(model.transmat_))
-)
-
-means["Inflation Direction"] = np.where(
-    means["Mean ISMI"] > 0,
-    "Inflation",
-    "Disinflation"
-)
-
-means["Persistence"] = np.where(
-    means["Mean IRF"] > data["IRF"].median(),
-    "Persistent",
-    "Transitory"
-)
-
-means["Regime"] = (
-    means["Inflation Direction"]
-    + " "
-    + means["Persistence"]
-)
-
-print(means.round(4))
-
-if means["Regime"].nunique() != 4:
-    print(
-        "WARNING: the estimated states do not "
-        "identify the four economic regimes."
-    )
-    
-# Probabilités filtrées et lissées
-from scipy.stats import multivariate_normal
-from scipy.special import logsumexp
-
-def filtered_probabilities(model, X):
-
-    T = len(X)
-    K = model.n_components
-
-    probabilities = np.zeros((T, K))
-
-    logLikelihood = np.column_stack([
-        multivariate_normal.logpdf(
-            X,
-            mean=model.means_[k],
-            cov=model.covars_[k]
-        )
-        for k in range(K)
-    ])
-
-    for t in range(T):
-
-        if t == 0:
-            prior = model.startprob_
-        else:
-            prior = (
-                probabilities[t - 1]
-                @ model.transmat_
+# Figure - Conditional correlations heatmap
+fig, axes = plt.subplots(2, 2, figsize=(14, 12), constrained_layout=True)
+
+vmin, vmax = -1, 1
+norm = TwoSlopeNorm(vmin=vmin, vcenter=0, vmax=vmax)
+
+for ax, regime in zip(axes.flat, regime_order):
+    mat = varcorrMat[regime].loc[assets, assets]
+
+    im = ax.imshow(mat.values, norm=norm, cmap="RdBu_r")
+
+    ax.set_title(regime, loc="left", fontweight="bold")
+    ax.set_xticks(range(len(assets)))
+    ax.set_yticks(range(len(assets)))
+    ax.set_xticklabels(assets, rotation=45, ha="right")
+    ax.set_yticklabels(assets)
+
+    # annotations
+    for i in range(len(assets)):
+        for j in range(len(assets)):
+            value = mat.iloc[i, j]
+            ax.text(
+                j, i, f"{value:.2f}",
+                ha="center", va="center",
+                fontsize=8,
+                color="white" if abs(value) > 0.5 else "black"
             )
 
-        logPosterior = (
-            np.log(np.maximum(prior, 1e-300))
-            + logLikelihood[t]
-        )
+cbar = fig.colorbar(im, ax=axes.ravel().tolist(), shrink=0.92)
+cbar.set_label("Correlation")
 
-        probabilities[t] = np.exp(
-            logPosterior - logsumexp(logPosterior)
-        )
-
-    return probabilities
-
-
-# Unique state identifiers
-labels = [
-    f"S{k}: {name}"
-    for k, name in enumerate(means["Regime"])
-]
-
-# Probabilités filtrées
-filtered = pd.DataFrame(
-    filtered_probabilities(model, X),
-    index=data.index,
-    columns=labels
+fig.suptitle(
+    "Cross-Asset Correlations Across Inflation Regimes",
+    fontsize=16,
+    fontweight="bold"
 )
-
-# Probabilités lissées
-smoothed = pd.DataFrame(
-    model.predict_proba(X),
-    index=data.index,
-    columns=labels
-)
-
-# Régime le plus probable
-regimes = filtered.idxmax(axis=1)
-
-# Probabilités du mois prochain
-predicted = pd.DataFrame(
-    filtered.values @ model.transmat_,
-    index=data.index,
-    columns=labels
-)
-
-print(filtered.tail())
-print(predicted.tail())
-
-# Représentations graphiques
-from matplotlib.patches import Ellipse
-
-colors = [
-    "#95BED3",
-    "#28678F",
-    "#D9A39D",
-    "#B64D4D"
-]
-
-fig, ax = plt.subplots(figsize=(11, 7))
-
-states = filtered.values.argmax(axis=1)
-
-scale = np.diag(scaler.scale_)
-
-for k in range(4):
-
-    mask = states == k
-
-    ax.scatter(
-        data.loc[mask, "ISMI"],
-        data.loc[mask, "IRF"],
-        color=colors[k],
-        alpha=0.45,
-        s=22,
-        label=labels[k]
-    )
-
-    center = scaler.inverse_transform(
-        model.means_[k:k+1]
-    )[0]
-
-    covariance = (
-        scale @ model.covars_[k] @ scale
-    )
-
-    eigenvalues, eigenvectors = np.linalg.eigh(
-        covariance
-    )
-
-    angle = np.degrees(np.arctan2(
-        eigenvectors[1, 1],
-        eigenvectors[0, 1]
-    ))
-
-    ellipse = Ellipse(
-        xy=center,
-        width=2 * np.sqrt(eigenvalues[1]),
-        height=2 * np.sqrt(eigenvalues[0]),
-        angle=angle,
-        facecolor=colors[k],
-        edgecolor=colors[k],
-        alpha=0.2
-    )
-
-    ax.add_patch(ellipse)
-
-    ax.scatter(
-        *center, color=colors[k],
-        marker="X", s=180,
-        edgecolor="white"
-    )
-
-ax.axvline(0, color="grey", ls="--", lw=1)
-
-ax.axhline(
-    data["IRF"].median(),
-    color="grey", ls="--", lw=1
-)
-
-ax.set_xlabel("Inflation Shock Momentum Index")
-ax.set_ylabel("Inflation persistence — IRF(1)")
-
-ax.set_title(
-    "Probabilistic Inflation Regime Compass",
-    loc="left", fontweight="bold"
-)
-
-ax.legend(frameon=False)
-ax.spines[["top", "right"]].set_visible(False)
-
-plt.tight_layout()
 plt.show()
 
-# Inflation régimes monitor
+
+# Poids par régime (in-sample) - Compass
+weights = {}
+
+Sig = dataAllocation[RISKY].cov().to_numpy()         # Full var-cov matrix (unconditional)
+R = dataAllocation[RISKY]                            # Full returns
+rf = dataAllocation[SAFE]                            # Full risk-free return
+excessReturns = R.mean()-rf.mean()                   # Full xsReturns
+Mu = R.mean()-rf.mean()
+
+for reg in regime_order:
+    print(f"Regime : {reg}")
+    R_Reg = dataAllocation.loc[dataAllocation["Regime"] == reg, RISKY]
+    rf_Reg = dataAllocation.loc[dataAllocation["Regime"] == reg, SAFE].mean()
+    SigReg = R_Reg.cov().to_numpy()
+    weights[reg] = xStarOpt(SigReg, R_Reg.mean(), rf_Reg.mean())
+    print("")
+
+regimeWeights = pd.DataFrame(
+    index=dataAllocation.index,
+    columns=RISKY,
+    dtype=float
+)
+
+for date, row in dataAllocation.iterrows():
+    reg = row["Regime"]
+    regimeWeights.loc[date] = weights[reg]
+
+# Unconditional 
+print(f"Unconditional")
+weights["Unconditional"] = xStarOpt(Sig, R.mean(), rf.mean())
+print("")
+
+# Long equities (S&P 500)
+print(f"Long equities")
+weights["Long equities"] = np.zeros(N)
+weights["Long equities"][0] = 1
+X = weights["Long equities"]
+
+# Annualised metrics
+print("Sum of weights:", X.sum())
+print("Expected portfolio return:", 12 * (X @ R.mean()))
+print("Expected excess return:", 12 * (X @ Mu))
+print("Expected volatility:", np.sqrt(12 * (X @ Sig @ X)))
+print("Sharpe ratio:", np.sqrt(12) * (X @ Mu) / np.sqrt(X @ Sig @ X))
+print("")
+
+
+# Inflation compass (MVO conditional regimes)
+print(f"Inflation compass strategy")
+rReg = (R * regimeWeights).sum(axis=1, skipna=False)
+sigReg = rReg.var()
+muReg = rReg - rf
+
+# Annualised metrics
+print("Sum of weights:", regimeWeights.sum(axis=1).mean())
+print("Portfolio return:", 12 * rReg.mean())
+print("Excess return:", 12 * muReg.mean())
+print("Volatility:", np.sqrt(12 * sigReg))
+print("Sharpe ratio:", np.sqrt(12) * muReg.mean() / np.sqrt(sigReg))
+
+# Transaction cost
+turnover = regimeWeights.diff().abs().sum(axis=1) # Sum abs(x_{i,t} - x_{i,t-1}) 
+transactionCosts = turnover * cost
+rRegNet = rReg - transactionCosts
+muRegNet = rRegNet - rf
+
+print("")
+print("Average annual costs (%):", transactionCosts.mean() * 12 * 100)
+# Annualised net metrics
+print("Portfolio return:", 12 * rRegNet.mean())
+print("Excess return:", 12 * muRegNet.mean())
+print("Volatility:", np.sqrt(12) * rRegNet.std())
+print("Sharpe ratio:", np.sqrt(12) * muRegNet.mean() / rRegNet.std())
+print("")
+
+
+# ============================================================
+# INFLATION COMPASS — DYNAMIC PORTFOLIO ALLOCATION
+# ============================================================
+
+W = regimeWeights.copy() * 100
+regimes = dataAllocation["Regime"].reindex(W.index)
+
+W.index = pd.PeriodIndex(W.index, freq="M").to_timestamp()
+regimes.index = W.index
+
+# Asset colors
+asset_colors = [
+    "#2B3A67",  # S&P 500
+    "#607D9B",  # IEF
+    "#A9BBD5",  # TLT
+    "#76948D",  # TIP
+    "#C4AA70",  # GLD
+    "#987769"   # DBC
+]
+
+# Regime colors — same palette as inflation regime chart
+regime_colors = {
+    "Disinflation - Transitory": "#A9BBD5",
+    "Disinflation - Persistent": "#2F6AA6",
+    "Inflation - Transitory": "#E3AA60",
+    "Inflation - Persistent": "#C3552A"
+}
+
+regime_labels = {
+    "Disinflation - Transitory": "DT",
+    "Disinflation - Persistent": "DP",
+    "Inflation - Transitory": "IT",
+    "Inflation - Persistent": "IP"
+}
+
 fig, ax = plt.subplots(figsize=(15, 5))
 
-ax.stackplot(
-    filtered.index.to_timestamp(),
-    filtered.values.T * 100,
-    colors=colors,
-    labels=filtered.columns,
-    alpha=0.9
-)
+# ============================================================
+# 1. REGIME SHADING
+# ============================================================
 
-ax.set_ylim(0, 100)
-ax.set_ylabel("Regime probability (%)")
+blocks = regimes.ne(regimes.shift()).cumsum()
 
-ax.set_title(
-    "US Inflation Regime Monitor",
-    loc="left", fontweight="bold"
-)
+for _, episode in regimes.groupby(blocks):
 
-ax.legend(
-    loc="upper center",
-    bbox_to_anchor=(0.5, -0.12),
-    ncol=2,
-    frameon=False
-)
+    reg = episode.iloc[0]
+    start = episode.index[0]
+    end = episode.index[-1] + pd.DateOffset(months=1)
 
-ax.spines[["top", "right"]].set_visible(False)
+    ax.axvspan(
+        start, end,
+        color=regime_colors[reg],
+        alpha=0.15,
+        linewidth=0,
+        zorder=0
+    )
 
-plt.tight_layout()
-plt.show()
+    # Label sufficiently long episodes
+    if len(episode) >= 6:
 
-
-# Matrices de transition
-transitionMatrix = pd.DataFrame(
-    model.transmat_,
-    index=labels,
-    columns=labels
-)
-
-print(transitionMatrix.round(3))
-
-fig, ax = plt.subplots(figsize=(10, 7))
-
-im = ax.imshow(
-    transitionMatrix.values,
-    cmap="Blues",
-    vmin=0,
-    vmax=1
-)
-
-ax.set_xticks(range(4), labels, rotation=30, ha="right")
-ax.set_yticks(range(4), labels)
-
-for i in range(4):
-    for j in range(4):
-
-        v = transitionMatrix.iloc[i, j]
+        midpoint = start + (end - start) / 2
 
         ax.text(
-            j, i, f"{v:.1%}",
+            midpoint, 1.02,
+            regime_labels[reg],
+            transform=ax.get_xaxis_transform(),
             ha="center",
-            va="center",
-            color="white" if v > 0.5 else "black"
+            va="bottom",
+            fontsize=8,
+            color=regime_colors[reg],
+            fontweight="bold"
         )
 
-ax.set_xlabel("Next regime")
-ax.set_ylabel("Current regime")
+# ============================================================
+# 2. STACKED PORTFOLIO WEIGHTS
+# ============================================================
 
-ax.set_title(
-    "Inflation regime transition probabilities",
-    loc="left", fontweight="bold"
+# Extend last allocation to cover the full final month
+W.loc[W.index[-1] + pd.DateOffset(months=1)] = W.iloc[-1]
+
+ax.stackplot(
+    W.index,
+    W.clip(lower=0).T.to_numpy(),
+    colors=asset_colors,
+    step="post",
+    alpha=0.95,
+    zorder=2
 )
 
-plt.colorbar(im, ax=ax)
+ax.stackplot(
+    W.index,
+    W.clip(upper=0).T.to_numpy(),
+    colors=asset_colors,
+    step="post",
+    alpha=0.95,
+    zorder=2
+)
+
+# ============================================================
+# 3. FORMATTING
+# ============================================================
+
+ax.axhline(0, color="black", lw=0.8, zorder=3)
+ax.axhline(100, color="black", lw=0.8,
+           ls="--", alpha=0.6, zorder=3)
+
+ax.set_ylabel("Portfolio weights")
+ax.yaxis.set_major_formatter(PercentFormatter(100))
+
+ax.xaxis.set_major_locator(mdates.YearLocator(2))
+ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+
+ax.set_xlim(W.index.min(), W.index.max())
+ax.spines[["top", "right"]].set_visible(False)
+ax.grid(axis="y", alpha=0.15)
+ax.set_axisbelow(True)
+
+# ============================================================
+# 4. LEGENDS
+# ============================================================
+
+asset_handles = [
+    Patch(facecolor=color, label=asset)
+    for asset, color in zip(W.columns, asset_colors)
+]
+
+asset_legend = ax.legend(
+    handles=asset_handles,
+    loc="upper center",
+    bbox_to_anchor=(0.5, -0.10),
+    ncol=len(W.columns),
+    frameon=False,
+    fontsize=10
+)
+
+ax.add_artist(asset_legend)
+
+regime_handles = [
+    Patch(
+        facecolor=color,
+        alpha=0.35,
+        label=f"{regime_labels[reg]}: {reg}"
+    )
+    for reg, color in regime_colors.items()
+]
+
+ax.legend(
+    handles=regime_handles,
+    loc="upper center",
+    bbox_to_anchor=(0.5, -0.19),
+    ncol=4,
+    frameon=False,
+    fontsize=9
+)
+
 plt.tight_layout()
+
+plt.savefig(
+    "Inflation_Compass_Allocation_IS.pdf",
+    bbox_inches="tight"
+)
+
 plt.show()
+
+
+
+# ============================================================
+# OUT-OF-SAMPLE ALLOCATION
+# ============================================================
+
+# Over the period (2019-...) up to currrent date (sample) we get the relevant metrics
+def estimateWeights(sample):
+
+    R = sample[RISKY].mean().to_numpy()
+    rf = sample[SAFE].mean()
+    Sig = sample[RISKY].cov().to_numpy()
+
+    return xStarOpt(Sig, R, rf, False) # Get the weights for t+1
+
+# Starting OOS...
+START_OOS = pd.Period("2019-06", freq="M")
+MIN_REGIME = 12 # At least 12 observations per regime to compute the metrics, optimise the weights (run the OOS overall)
+
+weightsCompassOOS = {}
+weightsUncondOOS = {}
+weights6040OOS = {}
+weightsEquityOOS = {}
+
+for date in dataAllocation.index:
+    # We compute targeted weights for each OOS date from 2019-01 to now
+    # Investment date (t+1)
+    nextDate = date + 1
+
+    if nextDate < START_OOS:
+        continue
+
+    if nextDate not in returns.index:
+        continue
+
+    # Historical information available up to date t (included)
+    sample = dataAllocation.loc[:date]
+
+    # Latest observable regime (reference month t-1) already shifted
+    reg = dataAllocation.loc[date, "Regime"]
+
+    # Unconditional MVO
+    X_Uncond = estimateWeights(sample)
+
+    # Conditional MVO
+    trainReg = sample.loc[sample["Regime"] == reg]
+
+    if len(trainReg) >= MIN_REGIME:
+        X_Compass = estimateWeights(trainReg)
+    else:
+        X_Compass = X_Uncond.copy()
+        print(f"To few data to compute the conditional weights ({date})")
+
+    # Store weights at investment date t+1
+    # Long equities
+    X_Equity = np.zeros(len(RISKY))
+    X_Equity[RISKY.index("^SP500TR")] = 1.
+
+    # 60/40 portfolio
+    X_6040 = np.zeros(len(RISKY))
+    X_6040[RISKY.index("^SP500TR")] = 0.60
+    X_6040[RISKY.index("IEF")] = 0.40
+
+    # Store target weights at investment date t+1
+    weightsUncondOOS[nextDate] = X_Uncond
+    weightsCompassOOS[nextDate] = X_Compass
+    weightsEquityOOS[nextDate] = X_Equity
+    weights6040OOS[nextDate] = X_6040
+
+
+# Convert to DataFrames...
+weightsCompassOOS = pd.DataFrame.from_dict(
+    weightsCompassOOS,
+    orient="index",
+    columns=RISKY
+)
+
+weightsUncondOOS = pd.DataFrame.from_dict(
+    weightsUncondOOS,
+    orient="index",
+    columns=RISKY
+)
+
+# Long equities
+weightsEquityOOS = pd.DataFrame.from_dict(
+    weightsEquityOOS,
+    orient="index",
+    columns=RISKY
+)
+
+# 60/40 portfolio
+weights6040OOS = pd.DataFrame.from_dict(
+    weights6040OOS,
+    orient="index",
+    columns=RISKY
+)
+
+
+# Net performances
+def portfolioBacktest(W, returns, cost=0.001):
+
+    # Realised asset returns
+    R = returns.loc[W.index, W.columns]
+
+    # Gross portfolio returns
+    rGross = (W * R).sum(axis=1, skipna=False)
+
+    # Weights after market movements
+    driftedWeights = (
+        W * (1 + R)
+    ).div(1 + rGross, axis=0)
+
+    # Actual turnover
+    turnover = (
+        W - driftedWeights.shift(1)
+    ).abs().sum(axis=1, skipna=False)
+
+    # No initial allocation cost
+    turnover.iloc[0] = 0
+
+    # Transaction costs
+    costs = turnover * cost
+
+    # Net portfolio returns
+    rNet = rGross - costs
+
+    return pd.DataFrame({
+        "Gross Return": rGross,
+        "Net Return": rNet,
+        "Turnover": turnover,
+        "Costs": costs
+    })
+    
+
+# Application performances nettes sur les 3 stratégies
+backtest = {
+    "Inflation Compass": portfolioBacktest(
+        weightsCompassOOS, returns
+    ),
+
+    "Unconditional": portfolioBacktest(
+        weightsUncondOOS, returns
+    ),
+
+    "Long equities": portfolioBacktest(
+        weightsEquityOOS, returns
+    ),
+    
+    "60 / 40 portfolio": portfolioBacktest(
+        weights6040OOS, returns
+    )
+}
+
+# Display results
+resultsOOS = {}
+
+for strategy, bt in backtest.items():
+
+    r = bt["Net Return"]
+    rf = returns.loc[r.index, SAFE]
+
+    mu = r - rf
+
+    wealth = (1 + r).cumprod()
+    drawdown = wealth / wealth.cummax().clip(lower=1) - 1
+
+    resultsOOS[strategy] = {
+
+        "Gross Return (%)":
+            12 * bt["Gross Return"].mean() * 100,
+
+        "Annual Costs (%)":
+            12 * bt["Costs"].mean() * 100,
+
+        "Net Return (%)":
+            12 * r.mean() * 100,
+
+        "Net Excess Return (%)":
+            12 * mu.mean() * 100,
+
+        "Volatility (%)":
+            np.sqrt(12) * r.std() * 100,
+
+        "Net Sharpe":
+            np.sqrt(12) * mu.mean() / r.std(),
+
+        "Max Drawdown (%)":
+            drawdown.min() * 100,
+
+        "Monthly Turnover (%)":
+            bt["Turnover"].mean() * 100,
+
+        "N": r.count()
+    }
+
+resultsOOS = pd.DataFrame(resultsOOS).T
+
+print(resultsOOS.round(2))
