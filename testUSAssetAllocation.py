@@ -1,5 +1,6 @@
 from fismi.io import load_input, save_persistence, load_config
 from fismi.models import estimate_persistence
+from matplotlib.colors import ListedColormap, BoundaryNorm
 from fismi.maths import rmse, localProjections, rollingLocalProjections
 from fismi.allocation import xStar, xStarOpt
 import matplotlib.pyplot as plt
@@ -1111,11 +1112,15 @@ def estimateWeights(sample):
 # Starting OOS...
 START_OOS = pd.Period("2019-06", freq="M")
 MIN_REGIME = 12 # At least 12 observations per regime to compute the metrics, optimise the weights (run the OOS overall)
+lambdas = [0.25, 0.50, 0.75] # Pour le SCE (avant Wald)
 
 weightsCompassOOS = {}
 weightsUncondOOS = {}
 weights6040OOS = {}
 weightsEquityOOS = {}
+weightsJudgmentOOS = {
+    l: {} for l in lambdas
+}
 
 for date in dataAllocation.index:
     # We compute targeted weights for each OOS date from 2019-01 to now
@@ -1156,6 +1161,11 @@ for date in dataAllocation.index:
     X_6040[RISKY.index("^SP500TR")] = 0.60
     X_6040[RISKY.index("IEF")] = 0.40
 
+    # Judgment-augmented allocation
+    for l in lambdas:
+        X_Judgment = X_6040 + l * (X_Compass - X_6040)
+        weightsJudgmentOOS[l][nextDate] = X_Judgment
+    
     # Store target weights at investment date t+1
     weightsUncondOOS[nextDate] = X_Uncond
     weightsCompassOOS[nextDate] = X_Compass
@@ -1189,7 +1199,6 @@ weights6040OOS = pd.DataFrame.from_dict(
     orient="index",
     columns=RISKY
 )
-
 
 # Net performances
 def portfolioBacktest(W, returns, cost=0.001):
@@ -1246,6 +1255,18 @@ backtest = {
     )
 }
 
+for l in lambdas:
+
+    W = pd.DataFrame.from_dict(
+        weightsJudgmentOOS[l],
+        orient="index",
+        columns=RISKY
+    )
+
+    backtest[f"Judgment Compass - {l:.0%}"] = (
+        portfolioBacktest(W, returns)
+    )
+    
 # Display results
 resultsOOS = {}
 
@@ -1291,3 +1312,114 @@ for strategy, bt in backtest.items():
 resultsOOS = pd.DataFrame(resultsOOS).T
 
 print(resultsOOS.round(2))
+
+
+
+# ============================================================
+# CROSS-ASSET ALLOCATION VIEWS
+# ============================================================
+# Excess returns
+xsReturns = dataAllocation[RISKY].sub(
+    dataAllocation[SAFE], axis=0
+)
+
+# Unconditional annualised expected excess returns
+Mu = 12 * xsReturns.mean() * 100
+
+# Conditional annualised expected excess returns
+MuReg = xsReturns.groupby(
+    allocationData["Regime"]
+).mean() * 12 * 100
+MuReg = MuReg.reindex(regime_order)
+
+# Conditional vs unconditional returns
+deltaMu = MuReg.sub(Mu, axis=1).T
+
+# Neutral band: +/- 2 annualised percentage points
+threshold = 2.
+
+preferences = deltaMu.apply(
+    lambda col: np.select(
+        [col > threshold, col < -threshold],
+        ["OW", "UW"],
+        default="N"
+    )
+)
+
+display(preferences)
+display(deltaMu.round(2))
+
+
+# Figure : cross-assets allocation
+scores = preferences.replace({
+    "UW": -1,
+    "N": 0,
+    "OW": 1
+}).astype(float)
+
+cmap = ListedColormap([
+    "#E9C4BB",
+    "#F0F0F0",
+    "#B8D5C2"
+])
+
+norm = BoundaryNorm(
+    [-1.5, -0.5, 0.5, 1.5], cmap.N
+)
+
+fig, ax = plt.subplots(figsize=(11, 5))
+
+ax.imshow(scores, cmap=cmap, norm=norm, aspect="auto")
+
+ax.set_xticks(
+    range(4),
+    ["Disinflation\nTransitory",
+     "Disinflation\nPersistent",
+     "Inflation\nTransitory",
+     "Inflation\nPersistent"]
+)
+
+ax.set_yticks(
+    range(len(RISKY)),
+    ["US Equities",
+     "Intermediate Treasuries",
+     "Long Treasuries",
+     "Inflation-linked Bonds",
+     "Gold",
+     "Commodities"]
+)
+
+for i in range(len(RISKY)):
+    for j in range(4):
+
+        ax.text(
+            j, i,
+            f"{preferences.iloc[i, j]}\n"
+            f"{deltaMu.iloc[i, j]:+.1f} pp",
+            ha="center",
+            va="center",
+            fontsize=11,
+            fontweight="medium"
+        )
+
+# ax.set_title(
+#     "The Inflation Compass — Cross-Asset Allocation Implications",
+#     loc="left",
+#     fontsize=13,
+#     fontweight="bold",
+#     pad=20
+# )
+
+ax.tick_params(length=0)
+
+for spine in ax.spines.values():
+    spine.set_visible(False)
+
+plt.tight_layout()
+
+plt.savefig(
+    "CrossAssetAllocationImplications.pdf",
+    bbox_inches="tight"
+)
+
+plt.show()
