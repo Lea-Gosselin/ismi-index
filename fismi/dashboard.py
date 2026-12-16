@@ -9,7 +9,7 @@ from scipy.stats import norm
 def export_dashboard(country):
     country = country.upper()
     config = load_config(country)
-    prices, _ = load_input(country)
+    prices, _, _ = load_input(country)
     headline = prices['HEADLINE'].sort_index().astype(float)
     rho_col = "RhoSmoothed"
     
