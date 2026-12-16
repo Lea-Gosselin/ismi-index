@@ -18,6 +18,10 @@ def export_dashboard(country):
     ismi = pd.read_parquet(ROOT / 'results' / f'{country}Ismi.parquet')
     persistence = pd.read_parquet(ROOT / 'results' / f'{country}Persistence.parquet')
     
+    # ISMI and persistence dataframes start-of-the-month indexes
+    persistence.index = pd.to_datetime(persistence.index).to_period("M").to_timestamp()
+    ismi.index = pd.to_datetime(ismi.index).to_period("M").to_timestamp()
+
     # Resize for the dashboard...
     sd = "2008-01-01"
     yoy = yoy[yoy.index >= sd]
