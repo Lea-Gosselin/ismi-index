@@ -1328,7 +1328,7 @@ Mu = 12 * xsReturns.mean() * 100
 
 # Conditional annualised expected excess returns
 MuReg = xsReturns.groupby(
-    allocationData["Regime"]
+    dataAllocation["Regime"]
 ).mean() * 12 * 100
 MuReg = MuReg.reindex(regime_order)
 
